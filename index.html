@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AirDraw 3D — 手势空中绘图与三维实体建模</title>
+    <link rel="stylesheet" href="/src/styles/main.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">AIRDRAW</span><span class="brand-3d">3D</span>
+          <span class="brand-sub">v1.0</span>
+        </div>
+        <nav class="step-nav" id="stepNav">
+          <button data-stage="draw" class="active"><span class="step-num">01</span> 画平面图形</button>
+          <button data-stage="build"><span class="step-num">02</span> 拉伸成立体</button>
+        </nav>
+        <div class="top-status">
+          <span class="chip" id="chipCamera">摄像头：关闭</span>
+          <span class="chip" id="chipHand">手部：—</span>
+          <span class="chip chip-project">AirDraw3D</span>
+          <button class="btn btn-export" id="topExport">导出 STL</button>
+        </div>
+      </header>
+
+      <div class="main-layout">
+        <aside class="toolbar" id="toolbar"></aside>
+
+        <main class="workspace">
+          <section class="view" id="view-camera-draw">
+            <div class="view-header">
+              <div>
+                <span class="view-kicker" id="cameraViewKicker">步骤 1 / 2 — 平面绘制</span>
+                <h1 id="cameraViewTitle">画一个平面图形</h1>
+              </div>
+              <div class="view-actions">
+                <button class="btn btn-warn hidden" id="btnConfirmExtrudeHeader" data-action="confirmAndExtrude">连接首尾并拉伸</button>
+                <button class="btn btn-primary btn-big" id="btnExtrudeHeader" data-action="extrudeNow">画好了 → 拉伸成立体</button>
+              </div>
+            </div>
+            <div class="stage-layout">
+              <div class="stage-shell" id="cameraStage">
+                <div class="stage-pane camera-pane" id="cameraPane">
+                  <video id="cameraVideo" autoplay playsinline muted></video>
+                  <canvas id="cameraOverlay"></canvas>
+                  <div class="camera-placeholder" id="cameraPlaceholder">
+                    <div class="placeholder-icon">◉</div>
+                    <div>摄像头未开启</div>
+                    <small>点右侧「开启摄像头」用手画，也可以直接用鼠标在画布上画，或加载演示图形</small>
+                  </div>
+                </div>
+                <div class="stage-pane drawing-pane" id="drawingPane">
+                  <canvas id="drawingCanvas"></canvas>
+                  <div class="pane-tag">平 面 绘 图 区</div>
+                </div>
+              </div>
+              <div class="live-card">
+                <h3>当前状态</h3>
+                <div class="kv"><span>摄像头</span><span id="liveCamera">关闭</span></div>
+                <div class="kv"><span>手部</span><span id="liveHand">未检测到</span></div>
+                <div class="kv"><span>捏合</span><span id="livePinch">—</span></div>
+                <div class="kv"><span>绘图</span><span id="liveDrawing">就绪</span></div>
+                <div class="kv"><span>食指尖</span><span id="liveTip">—</span></div>
+                <div class="kv"><span>点数</span><span id="livePoints">0</span></div>
+                <div class="kv"><span>当前笔画长度</span><span id="liveLength">0.0 mm</span></div>
+                <div class="kv"><span>推理后端</span><span id="liveDelegate">—</span></div>
+                <div class="kv"><span>断连恢复</span><span id="liveRecoveries">0 次</span></div>
+                <div class="live-help">
+                  <b>怎么操作</b>
+                  <p><b>1.</b> 捏合拇指与食指开始画，松开结束。也可以直接用鼠标画。<br/>
+                     <b>2.</b> 画完点「画好了 → 拉伸成立体」，程序自动把抖动抹平、把首尾接上，并生成 3D 实体。<br/>
+                     <b>3.</b> 在第 2 步调整长、宽、厚度，导出 STL。</p>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="view hidden" id="view-design">
+            <div class="view-header">
+              <div>
+                <span class="view-kicker">高级 — 二维轮廓细节</span>
+                <h1>二维轮廓编辑</h1>
+              </div>
+              <div class="view-actions">
+                <button class="btn btn-primary" data-action="backToBuild">返回立体预览</button>
+              </div>
+            </div>
+            <div class="design-layout">
+              <div class="canvas-card">
+                <canvas id="geometryCanvas"></canvas>
+              </div>
+            </div>
+          </section>
+
+          <section class="view hidden" id="view-build">
+            <div class="view-header">
+              <div>
+                <span class="view-kicker">步骤 2 / 2 — 三维实体</span>
+                <h1>拉伸成立体</h1>
+              </div>
+              <div class="view-hint">左键拖动旋转 · 滚轮缩放 · 右键拖动平移</div>
+            </div>
+            <div class="preview-shell">
+              <div id="preview3d"></div>
+              <div class="hud-box" id="previewHud">
+                <div class="hud-title">把平面图形沿厚度方向挤出，得到实体</div>
+                <div id="hudDimensions">—</div>
+                <div class="hud-sub" id="hudStatus">暂无有效模型</div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <aside class="properties" id="properties"></aside>
+      </div>
+
+      <footer class="statusbar" id="statusBar">
+        <span class="status-item"><b>工具</b> <span data-status="tool">画平面图形</span></span>
+        <span class="status-item"><b>摄像头</b> <span data-status="camera">关闭</span></span>
+        <span class="status-item"><b>手部</b> <span data-status="hand">—</span></span>
+        <span class="status-item"><b>帧率</b> <span data-status="fps">0 帧/秒</span></span>
+        <span class="status-item"><b>点位</b> <span data-status="points">0 点</span></span>
+        <span class="status-item"><b>模型</b> <span data-status="dimensions">—</span></span>
+        <span class="status-item"><b>几何</b> <span data-status="geometry">无轮廓</span></span>
+        <span class="status-item"><b>导出</b> <span data-status="export">就绪</span></span>
+      </footer>
+    </div>
+    <div class="toast-container" id="toasts"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
