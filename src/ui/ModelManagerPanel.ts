@@ -7,6 +7,7 @@ export interface ModelPanelCallbacks {
   onAction: (action: ModelPanelAction) => void;
   onSelect: (id: string) => void;
   onToggleVisible: (id: string) => void;
+  onToggleExportCheck: (id: string, checked: boolean) => void;
   onDelete: (id: string) => void;
   onRename: (id: string, name: string) => void;
   onParamChange: (id: string, key: 'thicknessMm' | 'diameterMm' | 'smoothingLevel', value: number) => void;
@@ -14,7 +15,7 @@ export interface ModelPanelCallbacks {
 
 const TEMPLATE = `
 <h2>模型列表</h2>
-<p class="plain-hint">平面拉伸实体与空间曲线实体统一管理；仅真实模型进入 STL 导出。</p>
+<p class="plain-hint">勾选要导出的模型；仅真实模型进入 STL 导出。</p>
 <div class="model-list" id="modelList"></div>
 <div class="prop-row prop-btn-row">
   <button class="btn" data-ma="undoModel">撤销</button>
@@ -27,7 +28,7 @@ const TEMPLATE = `
 <div class="prop-divider"></div>
 <h3>打印检查与导出</h3>
 <button class="btn btn-primary btn-block" data-ma="printCheck">打印检查（Watertight）</button>
-<button class="btn btn-export btn-big btn-block" data-ma="exportStl" id="btnModelExport">导出统一 STL</button>
+<button class="btn btn-export btn-big btn-block" data-ma="exportStl" id="btnModelExport">导出所选 STL</button>
 <div class="report-box" id="modelPanelReport">尚未进行打印检查。</div>
 `;
 
@@ -46,12 +47,12 @@ export class ModelManagerPanel {
     });
   }
 
-  render(manager: ModelManager): void {
+  render(manager: ModelManager, exportSelection?: ReadonlySet<string>): void {
     this.list.innerHTML = '';
     if (manager.count === 0) {
       const empty = document.createElement('div');
       empty.className = 'plain-hint';
-      empty.textContent = '暂无模型。可在「平面草图」生成拉伸实体，或在「空间绘画」绘制管状曲线。';
+      empty.textContent = '暂无模型。在「空间画布」画出的每一笔都会自动生成模型，回到这里即可预览与导出。';
       this.list.appendChild(empty);
     }
     for (const doc of manager.all) {
@@ -70,6 +71,14 @@ export class ModelManagerPanel {
       row.appendChild(info);
       const actions = document.createElement('div');
       actions.className = 'contour-actions';
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.className = 'model-export-check';
+      check.title = '勾选后导出到 STL';
+      check.checked = exportSelection ? exportSelection.has(doc.id) : true;
+      check.disabled = !doc.valid;
+      check.addEventListener('change', () => this.callbacks.onToggleExportCheck(doc.id, check.checked));
+      actions.appendChild(check);
       const mk = (text: string, title: string, fn: () => void) => {
         const b = document.createElement('button');
         b.className = 'btn btn-mini';
@@ -122,7 +131,12 @@ export class ModelManagerPanel {
       }
     }
     const exportBtn = this.report.parentElement?.querySelector<HTMLButtonElement>('#btnModelExport');
-    if (exportBtn) exportBtn.disabled = manager.getExportMeshes().length === 0;
+    if (exportBtn) {
+      const selectedIds = exportSelection ? Array.from(exportSelection) : undefined;
+      const count = manager.getExportMeshes(selectedIds).length;
+      exportBtn.disabled = count === 0;
+      exportBtn.textContent = `导出所选 STL（${count} 个模型）`;
+    }
   }
 
   setReport(text: string, ok: boolean): void {

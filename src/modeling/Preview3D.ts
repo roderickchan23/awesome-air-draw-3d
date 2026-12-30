@@ -109,12 +109,15 @@ export class Preview3D {
     this.displayMeshes = [];
   }
 
-  /** Displays multiple genuine model meshes (geometry ownership stays with caller). */
-  setMeshes(meshes: readonly THREE.Mesh[]): void {
+  /**
+   * Displays multiple genuine model meshes (geometry ownership stays with caller).
+   * refit=true 时自动调整相机；refit=false 时保持用户当前环绕视角（只更新模型集合）。
+   */
+  setMeshes(meshes: readonly THREE.Mesh[], refit = true): void {
     this.clearMesh();
     this.displayMeshes = meshes.slice();
     for (const mesh of this.displayMeshes) this.scene.add(mesh);
-    this.autoFrame();
+    if (refit) this.autoFrame();
   }
 
   /** Sets the left-hand controlled XYZ axis gizmo orientation. */

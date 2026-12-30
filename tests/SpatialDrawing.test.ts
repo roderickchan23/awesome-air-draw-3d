@@ -180,3 +180,126 @@ describe('Spatial drawing & tube solidification (Phase 4-5)', () => {
     tube.geometry.dispose();
   });
 });
+
+describe('笔尖光标与屏幕对齐（V2.3.1：白点跟手 / 直线不抖 / 双指中点）', () => {
+  it('uses the thumb+index midpoint as pen tip and clears tip when the hand leaves', () => {
+    const manager = new SpatialDrawingManager();
+    const frame = new CoordinateFrame();
+    const base = hand(0.5, 0.5, false, 0.08, 100);
+    const landmarks = Array.from({ length: 21 }, () => lm(0.5, 0.5));
+    landmarks[4] = lm(0.47, 0.5);
+    landmarks[8] = lm(0.51, 0.5); // 中点 0.49 → 镜像显示 0.51 → world x = +3mm
+    const pinching: HandRuntimeState = {
+      ...base,
+      pinch: { ...NO_HAND_STATE, pinching: true, handDetected: true },
+      landmarks
+    };
+    const shown = manager.update(pinching, frame, 100);
+    expect(shown.tipWorld !== null).toBe(true);
+    expect(shown.tipWorld!.x).toBeCloseTo(3, 1);
+    expect(shown.tipScreen).toBeNull(); // 未提供 screenTip 时走旧通道
+
+    const lost = manager.update(
+      { ...pinching, detected: false, landmarks: null, worldLandmarks: null, pinch: { ...NO_HAND_STATE } },
+      frame,
+      150
+    );
+    expect(lost.tipWorld).toBeNull();
+    expect(lost.tipScreen).toBeNull();
+    expect(lost.depthMm).toBeNull();
+    expect(lost.drawing).toBe(false);
+  });
+
+  it('screen-aligned path unprojects the smoothed tip at filtered depth (straight lines stay straight)', () => {
+    const VW = 900;
+    const VH = 300;
+    const DIST = 200;
+    const camera = new THREE.PerspectiveCamera(
+      (2 * Math.atan(100 / DIST) * 180) / Math.PI,
+      VW / VH,
+      1,
+      4000
+    );
+    camera.position.set(0, 0, DIST);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    const rc = new THREE.Raycaster();
+    const unproject = (s: { x: number; y: number }, z: number): THREE.Vector3 | null => {
+      rc.setFromCamera(new THREE.Vector2((s.x / VW) * 2 - 1, -((s.y / VH) * 2 - 1)), camera);
+      const r = rc.ray;
+      const t = (z - r.origin.z) / r.direction.z;
+      if (!Number.isFinite(t) || t <= 0) return null;
+      return r.origin.clone().addScaledVector(r.direction, t);
+    };
+
+    const manager = new SpatialDrawingManager();
+    manager.depthEstimator.calibrateReference(0.08, 120);
+    manager.depthEstimator.calibrateNear(0.16, 60);
+    const frame = new CoordinateFrame();
+    const plotted: THREE.Vector3[] = [];
+    let lastScreenY = 0;
+    let maxStepY = 0;
+    let prevY: number | null = null;
+    for (let i = 0; i < 60; i++) {
+      const ts = 1000 + i * 33;
+      const sx = 250 + i * 5;
+      const syNoise = i === 0 ? 0 : Math.sin(i * 1.9) * 2.4;
+      const sy = 150 + syNoise;
+      const palmW = 0.08 * (1 + Math.sin(i * 0.7) * 0.02); // 深度噪声 ±2%
+      const h = hand(0.5, 0.5, true, palmW, ts);
+      const st = manager.update(h, frame, ts, {
+        screenTip: { x: sx, y: sy },
+        unprojectAtDepth: unproject
+      });
+      if (st.tipWorld) plotted.push(st.tipWorld.clone());
+      lastScreenY = st.tipScreen?.y ?? 0;
+      if (prevY !== null) maxStepY = Math.max(maxStepY, Math.abs(st.tipScreen!.y - prevY));
+      prevY = st.tipScreen!.y;
+    }
+    expect(plotted.length).toBeGreaterThan(50);
+    // 投影回屏幕：y 始终贴在 150±2.0px 内（不会被深度/透视拉歪；原始噪声 ±2.4px），x 单调推进。
+    // 注：V2.3.2 起笔尖改用各向同性 One-Euro（两轴共用截止频率，沿迹/横迹滞后一致 → 圆弧不被拉出鼓包与折痕），
+    // 与运动垂直的抖动不再被单独压到极低截止频率（旧各向异性约 0.2px，现约 1.8px），但仍明显低于原始 ±2.4px。
+    let prevProjX = -Infinity;
+    for (const p of plotted) {
+      const v = p.clone().project(camera);
+      const px = ((v.x + 1) / 2) * VW;
+      const py = ((1 - v.y) / 2) * VH;
+      expect(Math.abs(py - 150)).toBeLessThan(2.0);
+      expect(px).toBeGreaterThan(prevProjX);
+      prevProjX = px;
+    }
+    // 平滑后的笔尖 y 不再跟随 ±2.4px 的逐帧抖动，且深度被压平在 ~120mm。
+    // 逐帧残留抖动同步放宽到 < 3.2px（原始约 3.9px）
+    expect(Math.abs(lastScreenY - 150)).toBeLessThan(2.0);
+    expect(maxStepY).toBeLessThan(3.2);
+    const zs = plotted.map((p) => p.z);
+    expect(Math.max(...zs) - Math.min(...zs)).toBeLessThan(3);
+
+    // 手离开画面 → 笔尖立刻消失，不再停留在原地
+    const gone = manager.update(
+      { ...hand(0.5, 0.5, false), detected: false, landmarks: null, worldLandmarks: null, pinch: { ...NO_HAND_STATE } },
+      frame,
+      4000
+    );
+    expect(gone.tipWorld).toBeNull();
+    expect(gone.tipScreen).toBeNull();
+  });
+
+  it('smoothSpatialStroke flattens sub-millimetre zigzag on a noisy straight stroke', () => {
+    const raw = Array.from({ length: 70 }, (_, i) => new THREE.Vector3(
+      i * 3,
+      0.8 * Math.sin(i * 2.1) + 0.45 * Math.cos(i * 1.13),
+      0.4 * Math.sin(i * 1.7)
+    ));
+    const rawRms = Math.sqrt(raw.reduce((s, p) => s + p.y * p.y + p.z * p.z, 0) / raw.length);
+    expect(rawRms).toBeGreaterThan(0.5);
+    const result = smoothSpatialStroke(raw, { level: 35 });
+    let sum = 0;
+    for (const p of result.smoothed) sum += p.y * p.y + p.z * p.z;
+    const rms = Math.sqrt(sum / result.smoothed.length);
+    expect(rms).toBeLessThan(rawRms * 0.6);
+    expect(result.simplified.length).toBeLessThan(8);
+    expect(result.smoothed.length).toBeGreaterThan(5);
+  });
+});

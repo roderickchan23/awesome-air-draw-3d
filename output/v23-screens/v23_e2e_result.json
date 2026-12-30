@@ -1,0 +1,56 @@
+{
+  "steps": [
+    "步骤导航与空间工具栏: {\"modes\":[\"空间画布\",\"三维模型\"],\"active\":\"spatial\",\"constraints\":[\"3D 立体*\",\"2D 平面\"],\"planeState\":\"3D 自由空间 · 含 Z 深度\",\"hint\":\"左手：捏住 X / Y / Z 轴拖动旋转坐标系 · 右手：按当前工具执行（绘制 / 选择 / 擦除）\"}",
+    "空间视口矩形: {\"x\":296,\"y\":134,\"w\":982,\"h\":432}",
+    "进入空间画布自动开始识别: true",
+    "识别中鼠标拖拽后笔画数=0（期望 0）；toast=",
+    "已手动结束双手识别（关闭摄像头/跟踪），进入鼠标备用绘图验证",
+    "切到 2D 平面: {\"text\":\"2D · 锁定 XY 平面（随坐标轴旋转）\",\"locked\":true,\"active\":true}",
+    "2D drag debug: {\"dbg\":{\"pd\":1,\"pm\":34,\"pu\":1,\"targets\":[\"DIV#spatialViewport\"]},\"toasts\":\"已记录第 1 个平面轮廓继续画孔洞或其他轮廓；每完成一笔自动重建成实体。×平面轮廓已拉伸成实体沿草图平面法线拉伸，132 个三角形 · Watertight。×\",\"strokes\":0,\"rows\":1,\"hud\":\"左手：未检测到 · 右手：就绪\\n平面轮廓点 0 · 已记录轮廓 1\"}",
+    "2D 平面轮廓绘制后 toast: 已记录第 1 个平面轮廓继续画孔洞或其他轮廓；每完成一笔自动重建成实体。×平面轮廓已拉伸成实体沿草图平面法线拉伸，132 个三角形 · Watertight。×",
+    "2D 后模型列表: [{\"head\":\"平面锁定实体 定向草图实体\",\"info\":\"有效 · 封闭 · 100.5 × 76.3 × 5.0 mm · 132 三角形\",\"triangles\":132,\"checked\":true,\"checkDisabled\":false}]",
+    "切到 3D 立体: 3D 自由空间 · 含 Z 深度",
+    "3D 笔画后模型列表: [{\"head\":\"平面锁定实体 定向草图实体\",\"triangles\":132,\"checked\":true},{\"head\":\"空间曲线实体 空间曲线实体\",\"triangles\":2224,\"checked\":true}]",
+    "三维模型视图: {\"toolbarHidden\":true,\"propsHidden\":true,\"spatialHidden\":true,\"activeMode\":\"model\",\"kicker\":\"步骤 2 / 2 — 三维模型\",\"hint\":\"鼠标拖动旋转视角 · 滚轮缩放 · 右键平移 · 鼠标不参与绘画（画笔只跟手指）\",\"previewCanvases\":[{\"w\":1536,\"h\":666}],\"exportBtn\":\"导出所选 STL（2 个模型）\",\"exportDisabled\":false,\"hudStatus\":\"已勾选 2 / 2 个模型可导出 STL · 鼠标拖动旋转视角\"}",
+    "模型列表: [{\"head\":\"平面锁定实体 定向草图实体\",\"info\":\"有效 · 封闭 · 100.5 × 76.3 × 5.0 mm · 132 三角形\",\"triangles\":132,\"checked\":true,\"checkDisabled\":false},{\"head\":\"空间曲线实体 空间曲线实体\",\"info\":\"有效 · 封闭 · 195.6 × 18.0 × 2.0 mm · 2224 三角形\",\"triangles\":2224,\"checked\":true,\"checkDisabled\":false}]",
+    "取消勾选第一个模型后按钮: {\"btn\":\"导出所选 STL（1 个模型）\",\"disabled\":false} 勾选状态=[false,true]",
+    "打印检查(所选子集): 打印检查 PASS · 1 个模型 · 2224 三角形 包围盒 195.64 × 18.04 × 2.00 mm 封闭 Watertight：是 · 边界边 0 · 非流形边 0 · 退化法线 0",
+    "导出所选 1 个：期望三角形=2224 实际下载=[{\"triangles\":2224,\"watertight\":true,\"size\":\"195.64 x 18.04 x 2.00 mm\",\"boundary\":0,\"nonManifold\":0}]",
+    "全部勾选按钮: 导出所选 STL（2 个模型） 勾选=[true,true]",
+    "导出全部 2 个：期望三角形合计=2356 实际=2356 watertight=true size=195.64 x 76.28 x 6.00 mm",
+    "点击模型「选」后 selected 行数=1",
+    "返回空间画布: {\"strokes\":1,\"badge\":\"双手识别未开始 · 点左侧「开始双手识别」\",\"planeState\":\"3D 自由空间 · 含 Z 深度\"}"
+  ],
+  "downloads": [
+    {
+      "file": "AirDraw3D_20261230_192001.stl",
+      "triangles": 2224,
+      "size": "195.64 x 18.04 x 2.00 mm",
+      "boundaryEdges": 0,
+      "nonManifoldEdges": 0,
+      "degenerateNormals": 0,
+      "watertight": true
+    },
+    {
+      "file": "AirDraw3D_20261230_192005.stl",
+      "triangles": 2356,
+      "size": "195.64 x 76.28 x 6.00 mm",
+      "boundaryEdges": 0,
+      "nonManifoldEdges": 0,
+      "degenerateNormals": 0,
+      "watertight": true
+    }
+  ],
+  "exceptions": [],
+  "consoleErrors": [],
+  "shots": [
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\01-spatial-initial.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\02-spatial-2d-plane.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\03-spatial-2d-drawn.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\04-spatial-3d-drawn.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\05-model-preview.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\06-model-all-checked.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\07-model-selected.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v23-screens\\08-back-to-spatial.png"
+  ]
+}

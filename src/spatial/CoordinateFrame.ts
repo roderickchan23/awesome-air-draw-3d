@@ -54,14 +54,41 @@ export class CoordinateFrame {
   }
 }
 
+/** Frame axis name (used by the left-hand grab interaction). */
+export type FrameAxis = 'x' | 'y' | 'z';
+
+/** 坐标轴默认颜色（与 createAxisGizmo 一致）。 */
+export const AXIS_BASE_COLORS: Record<FrameAxis, number> = {
+  x: 0xe05252,
+  y: 0x4caf7d,
+  z: 0x4a90d9
+};
+
+/** 手指捏住（hover / selected）时的轴高亮颜色。 */
+export const AXIS_HIGHLIGHT_COLORS: Record<FrameAxis, number> = {
+  x: 0xffa3a3,
+  y: 0x96f7bd,
+  z: 0x9bcbff
+};
+
+/** 空间画布中坐标轴 gizmo 的长度（mm）；V2Controller 的抓取命中检测复用此值。 */
+export const FRAME_GIZMO_SIZE = 60;
+
 /** Visual XYZ axis gizmo attached to the user coordinate frame (never exported). */
 export function createAxisGizmo(size = 60): THREE.Group {
   const group = new THREE.Group();
   group.name = 'userFrameGizmo';
   const origin = new THREE.Vector3(0, 0, 0);
-  group.add(new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), origin, size, 0xe05252, size * 0.18, size * 0.09));
-  group.add(new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), origin, size, 0x4caf7d, size * 0.18, size * 0.09));
-  group.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), origin, size, 0x4a90d9, size * 0.18, size * 0.09));
+  const defs: Array<[FrameAxis, THREE.Vector3]> = [
+    ['x', new THREE.Vector3(1, 0, 0)],
+    ['y', new THREE.Vector3(0, 1, 0)],
+    ['z', new THREE.Vector3(0, 0, 1)]
+  ];
+  for (const [axis, dir] of defs) {
+    const arrow = new THREE.ArrowHelper(dir, origin, size, AXIS_BASE_COLORS[axis], size * 0.18, size * 0.09);
+    arrow.userData.axis = axis;
+    group.add(arrow);
+  }
   const dot = new THREE.Mesh(
     new THREE.SphereGeometry(size * 0.035, 12, 8),
     new THREE.MeshBasicMaterial({ color: 0x1f2933 })

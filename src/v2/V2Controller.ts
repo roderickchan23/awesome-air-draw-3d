@@ -3,19 +3,31 @@ import type { CameraManager } from '../camera/CameraManager';
 import type { HandTracker } from '../camera/HandTracker';
 import type { SkeletonRenderer } from '../camera/SkeletonRenderer';
 import { BimanualGestureManager, type BimanualState } from '../camera/BimanualGestureManager';
-import { NO_HAND_STATE } from '../camera/GestureDetector';
+import { NO_HAND_STATE, pinchTip } from '../camera/GestureDetector';
+import { IsotropicOneEuroFilter2D } from '../geometry/OneEuroFilter';
 import { palmWidth } from '../spatial/PalmOrientation';
-import { SpatialController } from '../spatial/SpatialController';
+import { SpatialController, type SpatialControllerStatus } from '../spatial/SpatialController';
 import { SpatialDrawingManager } from '../spatial/SpatialDrawingManager';
-import { smoothSpatialStroke } from '../spatial/SpatialSmoothing';
+import { CoordinateFrame, FRAME_GIZMO_SIZE, type FrameAxis } from '../spatial/CoordinateFrame';
+import { AxisGrabController } from '../spatial/AxisGrabController';
 import { ContourManager } from '../geometry/ContourManager';
+import { repairOverlappingContours, type RepairedPolygon } from '../geometry/ContourRepair';
 import { ContourManagerPanel, type ContourPanelAction } from '../ui/ContourManagerPanel';
 import { ModelManager } from '../modeling/ModelManager';
 import { ModelManagerPanel, type ModelPanelAction } from '../ui/ModelManagerPanel';
 import { SketchPlane } from '../modeling/OrientedSketchBuilder';
 import { Preview3D } from '../modeling/Preview3D';
+import { buildSpatialTube } from '../modeling/SpatialTubeBuilder';
 import { SpatialSettingsPanel, DEFAULT_SPATIAL_SETTINGS, type SpatialSettings, type SpatialSettingsAction } from '../ui/SpatialSettingsPanel';
-import { SpatialWorkspace, type SpatialToolAction } from '../ui/SpatialWorkspace';
+import { HandStatusPanel } from '../ui/HandStatusPanel';
+import { CameraOverlayWorkspace } from '../ui/CameraOverlayWorkspace';
+import { SpatialToolbar, type SpatialToolbarAction, type SpatialToolbarTool } from '../ui/SpatialToolbar';
+import { StrokeManagerPanel } from '../ui/StrokeManagerPanel';
+import { ObjectPropertiesPanel, type ObjectPropertyAction } from '../ui/ObjectPropertiesPanel';
+import { SpatialStrokeDocument, type StrokeRecord } from '../spatial/SpatialStrokeDocument';
+import { SpatialStrokeSelection } from '../spatial/SpatialStrokeSelection';
+import { SpatialStrokeEditor } from '../spatial/SpatialStrokeEditor';
+import { smoothSpatialStroke } from '../spatial/SpatialSmoothing';
 import { downloadStl, generateStlFilename, type StlGroupExportResult } from '../export/STLExporterManager';
 import type { AppSettings, Point2D } from '../utils/Constants';
 
@@ -25,6 +37,8 @@ export interface V2Host {
   getVideo(): HTMLVideoElement;
   getCameraManager(): CameraManager;
   getTracker(): HandTracker | null;
+  /** Lazily creates the MediaPipe tracker so spatial capture works even when the V1 flow never started it. */
+  ensureTracker(): Promise<HandTracker | null>;
   getSettings(): AppSettings;
   getPreview3D(): Preview3D | null;
   ensurePreview3D(): Preview3D | null;
@@ -54,6 +68,16 @@ function rectPoints(cx: number, cy: number, w: number, h: number): Point2D[] {
   return [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }, { x: x0, y: y0 }];
 }
 
+/** Flattens union-repaired polygons back into raw contours (outers + holes). */
+function flatRepairContours(polys: readonly RepairedPolygon[]): Array<{ id: string; points: Point2D[] }> {
+  const out: Array<{ id: string; points: Point2D[] }> = [];
+  polys.forEach((p, i) => {
+    out.push({ id: `R${i + 1}O`, points: p.outer });
+    p.holes.forEach((h, j) => out.push({ id: `R${i + 1}H${j + 1}`, points: h }));
+  });
+  return out;
+}
+
 /**
  * V2.0 orchestration: bimanual tracking, left-hand spatial controller,
  * right-hand spatial drawing, oriented sketch, multi-contour hierarchy and
@@ -65,11 +89,35 @@ export class V2Controller {
   readonly spatialController = new SpatialController();
   readonly spatialDrawing = new SpatialDrawingManager();
 
+  /** 初始为 'sketch'（setMode 会把它归一为 spatial，并强制执行一次视图同步）。 */
   private mode: AppMode = 'sketch';
   private bimanual: BimanualGestureManager;
   private spatialSettings: SpatialSettings = { ...DEFAULT_SPATIAL_SETTINGS };
   private spatialPreview: Preview3D | null = null;
-  private spatialWorkspace: SpatialWorkspace;
+  private overlay: CameraOverlayWorkspace | null = null;
+  private handStatus: HandStatusPanel;
+  private toolbar: SpatialToolbar;
+  private strokeDoc = new SpatialStrokeDocument();
+  private selection = new SpatialStrokeSelection();
+  private strokeEditor: SpatialStrokeEditor | null = null;
+  private strokePanel: StrokeManagerPanel;
+  private propsPanel: ObjectPropertiesPanel;
+  private strokeModels = new Map<string, string>();
+  /** 用户在三维模型面板中勾选的「导出集合」（新增模型默认勾选）。 */
+  private readonly exportSelection = new Set<string>();
+  /** 已登记过的模型 id（用于识别新出现 / 已删除的模型）。 */
+  private readonly knownModelIds = new Set<string>();
+  private readonly axisGrab = new AxisGrabController();
+  /** 一次抓轴拖动期间累计的世界空间旋转（松手时一次性烘焙进笔画文档）。 */
+  private readonly frameDragDelta = new THREE.Quaternion();
+  /** 自由 3D 绘图使用的“屏幕对齐”恒等坐标系（世界 = 相机平面坐标，保证笔画对齐指尖）。 */
+  private readonly screenAlignedFrame = new CoordinateFrame();
+  private activeTool: SpatialToolbarTool = 'draw';
+  private drawConstraint: 'free' | 'plane' = 'free';
+  private planeLocked = false;
+  private hoverStrokeId: string | null = null;
+  private hudEl: HTMLElement;
+  private spatialWorkspaceBadge: HTMLElement;
   private spatialSettingsPanel: SpatialSettingsPanel;
   private contourPanel: ContourManagerPanel;
   private modelPanel: ModelManagerPanel;
@@ -79,8 +127,14 @@ export class V2Controller {
   private orientedPlane = new SketchPlane();
   private orientedContours: Array<{ id: string; points: Point2D[] }> = [];
   private orientedCurrent: Point2D[] = [];
-  private spatialTool: 'spatialDrawing' | 'eraser' = 'spatialDrawing';
+  private rightPinchActive = false;
   private mouseDrawing = false;
+  private mousePlaneDrawing = false;
+  /** 2D 平面模式的笔尖屏幕平滑（拇指+食指中点，CSS px）。 */
+  private readonly planeTipFilter = new IsotropicOneEuroFilter2D(0.5, 0.12, 0.8);
+  private planeTipScreen: { x: number; y: number } | null = null;
+  /** 上次同步工作区边界盒的尺寸指纹（避免每帧重建 Box3Helper）。 */
+  private lastWorkspaceBoxKey = '';
   private lastPalmWidth = 0;
   private lastUiUpdate = 0;
   private disposed = false;
@@ -101,12 +155,26 @@ export class V2Controller {
       mirrorDisplay: settings.mirrorCamera
     });
 
-    this.spatialWorkspace = new SpatialWorkspace(
-      byId('spatialTools'),
-      byId('handStatusPanel'),
-      byId('spatialHud'),
-      { onAction: (action) => this.onSpatialTool(action) }
-    );
+    this.hudEl = byId('spatialHud');
+    this.spatialWorkspaceBadge = byId('spatialBadge');
+    this.handStatus = new HandStatusPanel(byId('handStatusPanel'));
+    this.toolbar = new SpatialToolbar(byId('spatialTools'), {
+      onAction: (action) => this.onToolbarAction(action)
+    });
+    this.strokePanel = new StrokeManagerPanel(byId('strokeManagerPanel'), {
+      onSelect: (id, mode) => this.selection.click(id, mode, this.strokeDoc.all.map((r) => r.id)),
+      onToggleHidden: (id) => this.setStrokeVisible(id, undefined),
+      onToggleLocked: (id) => this.setStrokeLocked(id, undefined),
+      onRename: (id, name) => { this.strokeDoc.update(id, { name }, 'rename stroke'); this.afterDocChange(id); },
+      onDelete: (id) => this.deleteStroke(id),
+      onAction: (action) => this.onStrokeListAction(action)
+    });
+    this.propsPanel = new ObjectPropertiesPanel(byId('objectPropsPanel'), {
+      onParamChange: (id, key, value, commit) => this.onStrokeParam(id, key, value, commit),
+      onAction: (action) => this.onPropsAction(action)
+    });
+    this.selection.onChange = (ids) => this.onSelectionChange(ids);
+
     this.spatialSettingsPanel = new SpatialSettingsPanel(byId('spatialSettings'), {
       onSettingChange: (key, value) => this.onSpatialSettingChange(key, value),
       onAction: (action) => this.onSpatialSettingsAction(action)
@@ -124,17 +192,28 @@ export class V2Controller {
     });
     this.modelPanel = new ModelManagerPanel(byId('modelPanel'), {
       onAction: (action) => this.onModelPanelAction(action),
-      onSelect: (id) => { this.modelManager.select(id); this.refreshModelPreview(); this.renderModelPanel(); },
+      onSelect: (id) => {
+        this.modelManager.select(id);
+        this.refreshModelPreview(false);
+        this.renderModelPanel();
+      },
       onToggleVisible: (id) => {
         const doc = this.modelManager.all.find((d) => d.id === id);
         if (doc) this.modelManager.setVisible(id, !doc.visible);
-        this.refreshModelPreview(); this.renderModelPanel();
+        this.refreshModelPreview(false);
+        this.renderModelPanel();
       },
-      onDelete: (id) => { this.modelManager.delete(id); this.refreshModelPreview(); this.renderModelPanel(); },
+      onToggleExportCheck: (id, checked) => this.onToggleModelExport(id, checked),
+      onDelete: (id) => {
+        this.modelManager.delete(id);
+        this.refreshModelPreview(false);
+        this.renderModelPanel();
+      },
       onRename: (id, name) => { this.modelManager.rename(id, name); this.renderModelPanel(); },
       onParamChange: (id, key, value) => {
         this.modelManager.updateParams(id, { [key]: value });
-        this.refreshModelPreview(); this.renderModelPanel();
+        this.refreshModelPreview(false);
+        this.renderModelPanel();
       }
     });
 
@@ -143,6 +222,8 @@ export class V2Controller {
     this.bimanual.configure(this.buildBimanualConfig());
     this.bindModeNav();
     this.bindSpatialMouse();
+    // V2.2 默认进入统一空间画布（摄像头叠加主工作区）。
+    this.setMode('spatial');
   }
 
   get currentMode(): AppMode { return this.mode; }
@@ -179,7 +260,16 @@ export class V2Controller {
     this.spatialDrawing.finishStroke();
     this.orientedCurrent = [];
     this.captureActive = false;
-    this.spatialWorkspace.setCaptureState(false);
+    this.axisGrab.reset();
+    this.frameDragDelta.identity();
+    this.planeTipScreen = null;
+    this.planeTipFilter.reset();
+    this.overlay?.setAxisHighlight(null, false);
+    this.overlay?.setBrushTip(null);
+    this.overlay?.setCursor(null);
+    this.overlay?.setHandStates(null, null);
+    this.overlay?.setCoordinateFrame(this.spatialController.frame.quaternion);
+    this.toolbar.setCaptureState(false);
   }
 
   private bindModeNav(): void {
@@ -190,16 +280,18 @@ export class V2Controller {
   }
 
   setMode(next: AppMode): void {
-    if (next === this.mode && next !== 'model') return;
+    if (next === this.mode && next !== 'model') {
+      // sketch 模式已从顶级导航移除；把它归一为 spatial。
+      if (next === 'sketch') { this.mode = 'spatial'; next = 'spatial'; }
+      else return;
+    }
+    if (next === 'sketch') next = 'spatial';
     if (this.mode === 'spatial' && next !== 'spatial') {
       this.stopCapture();
       this.spatialDrawing.finishStroke();
-      this.spatialPreview?.setPreviewLine(null);
-      this.spatialPreview?.setCursor(null);
-    }
-    if (this.orientedSketchActive && next !== 'sketch') {
-      this.orientedSketchActive = false;
-      byId('orientedControls').classList.add('hidden');
+      this.overlay?.setPreviewLine(null);
+      this.overlay?.setCursor(null);
+      this.overlay?.setVideoSource(null);
     }
     this.mode = next;
     document.querySelectorAll<HTMLButtonElement>('#modeNav [data-mode]').forEach((btn) => {
@@ -219,18 +311,25 @@ export class V2Controller {
       properties.classList.add('hidden');
       contourPanel.classList.add('hidden');
       modelPanel.classList.add('hidden');
-      this.ensureSpatialPreview();
+      this.ensureOverlay();
       this.spatialSettingsPanel.sync(this.spatialSettings);
       this.spatialSettingsPanel.setCalibration(this.spatialDrawing.depthEstimator.state);
+      this.renderStrokePanel();
+      this.axisGrab.reset();
+      this.overlay?.setAxisHighlight(null, false);
+      this.toolbar.setHistory(this.strokeDoc.canUndo, this.strokeDoc.canRedo);
+      // Vision Pro-style immediacy: entering Spatial starts tracking right away.
+      if (!this.captureActive) void this.startCapture();
     } else if (next === 'model') {
       spatialView.classList.add('hidden');
-      toolbar.classList.remove('hidden');
-      properties.classList.remove('hidden');
+      // 第二步「三维模型」只保留 3D 预览 + 模型列表面板（V1 工具栏/属性面板属于旧平面流程，隐藏）
+      toolbar.classList.add('hidden');
+      properties.classList.add('hidden');
       contourPanel.classList.add('hidden');
       modelPanel.classList.remove('hidden');
       for (const id of v1Views) byId(id).classList.toggle('hidden', id !== 'view-build');
-      this.refreshModelPreview();
       this.renderModelPanel();
+      this.refreshModelPreview(true);
     } else {
       spatialView.classList.add('hidden');
       toolbar.classList.remove('hidden');
@@ -243,19 +342,59 @@ export class V2Controller {
     this.updateTopHandChips(null);
   }
 
-  private ensureSpatialPreview(): Preview3D {
-    if (this.spatialPreview) return this.spatialPreview;
+  /** Creates (once) the camera-overlay workspace and the stroke editor bound to its scene. */
+  private ensureOverlay(): CameraOverlayWorkspace {
+    if (this.overlay) return this.overlay;
     const container = byId('spatialViewport');
-    this.spatialPreview = new Preview3D(container);
-    this.spatialPreview.setWorkspaceBounds(new THREE.Vector3(
-      this.spatialSettings.workspaceWidthMm,
+    this.overlay = new CameraOverlayWorkspace(container, {
+      workspaceWidthMm: this.spatialSettings.workspaceWidthMm,
+      workspaceHeightMm: this.spatialSettings.workspaceHeightMm,
+      workspaceDepthMm: this.spatialSettings.workspaceDepthMm
+    });
+    this.lastWorkspaceBoxKey = '';
+    this.overlay.setWorkspaceBounds(new THREE.Vector3(
+      this.overlay.visibleWidthAtZ0(),
       this.spatialSettings.workspaceHeightMm,
       this.spatialSettings.workspaceDepthMm
     ));
-    this.spatialPreview.setCoordinateFrame(this.spatialController.frame.quaternion);
-    this.spatialPreview.autoFrame();
-    return this.spatialPreview;
+    this.overlay.setCoordinateFrame(this.spatialController.frame.quaternion);
+    this.overlay.setMirrored(this.host.getSettings().mirrorCamera);
+    this.strokeEditor = new SpatialStrokeEditor(this.overlay.scene, this.strokeDoc);
+    if (import.meta.env.DEV) {
+      // 仅开发模式：给端到端脚本提供叠加层/控制器句柄（生产构建会被摇掉）
+      (window as unknown as { __airDrawDebug?: unknown }).__airDrawDebug = {
+        overlay: this.overlay,
+        controller: this
+      };
+    }
+    this.strokeEditor.setMeshFactory((record) => {
+      try {
+        const { geometry } = buildSpatialTube(record.originalPoints, {
+          diameterMm: record.radius * 2,
+          radialSegments: this.spatialSettings.radialSegments,
+          smoothingLevel: record.smoothingLevel,
+          closed: record.closed,
+          maxTubularSegments: 220
+        });
+        const mesh = new THREE.Mesh(
+          geometry,
+          new THREE.MeshStandardMaterial({ color: record.color, metalness: 0.1, roughness: 0.55 })
+        );
+        return mesh;
+      } catch {
+        return null;
+      }
+    });
+    // 已有笔画的 Mesh 重建（如 undo/redo 恢复后）。
+    for (const rec of this.strokeDoc.all) this.strokeEditor.rebuild(rec.id);
+    this.applySelectionVisuals();
+    if (this.captureActive && this.host.getCameraManager().isRunning) {
+      const stream = this.host.getVideo().srcObject as MediaStream | null;
+      this.overlay.setVideoSource(stream);
+    }
+    return this.overlay;
   }
+
 
   /** Called from V1 main.ts for actions added to the existing panels. */
   handlePanelAction(action: string): boolean {
@@ -288,12 +427,69 @@ export class V2Controller {
 
   private renderContourPanel(): void {
     this.contourPanel.render(this.contourManager.contourSet, this.contourManager.selection);
-    this.host.setExportEnabled(this.modelManager.getExportMeshes().length > 0);
+    this.updateExportEnabled();
   }
 
   private renderModelPanel(): void {
-    this.modelPanel.render(this.modelManager);
-    this.host.setExportEnabled(this.modelManager.getExportMeshes().length > 0);
+    this.syncExportSelection();
+    this.modelPanel.render(this.modelManager, this.exportSelection);
+    this.updateExportEnabled();
+    if (this.mode === 'model') this.updateModelHud();
+  }
+
+  /** 三维模型视图左上角 HUD：按当前模型与勾选状态显示统计（替代 V1 旧文案）。 */
+  private updateModelHud(): void {
+    const dims = document.getElementById('hudDimensions');
+    const status = document.getElementById('hudStatus');
+    const total = this.modelManager.all.length;
+    const totalTri = this.modelManager.all.reduce((sum, d) => sum + (d.validation?.triangleCount ?? 0), 0);
+    const selected = this.getSelectedExportMeshes().length;
+    if (dims) dims.textContent = total > 0 ? `${total} 个模型 · 共 ${totalTri} 个三角形` : '—';
+    if (status) {
+      status.textContent = total === 0
+        ? '还没有模型 — 回到「空间画布」画几笔，这里会自动出现预览'
+        : `已勾选 ${selected} / ${total} 个模型可导出 STL · 鼠标拖动旋转视角`;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 导出勾选集合与模型预览（V2.3）
+  // ------------------------------------------------------------------
+
+  /** 新增模型默认勾选；已删除的模型从勾选集合移除；保留用户已做的取消勾选。 */
+  private syncExportSelection(): void {
+    const all = new Set(this.modelManager.all.map((d) => d.id));
+    for (const id of Array.from(this.knownModelIds)) {
+      if (!all.has(id)) {
+        this.knownModelIds.delete(id);
+        this.exportSelection.delete(id);
+      }
+    }
+    for (const id of all) {
+      if (!this.knownModelIds.has(id)) {
+        this.knownModelIds.add(id);
+        this.exportSelection.add(id);
+      }
+    }
+  }
+
+  private getSelectedExportIds(): string[] {
+    const all = new Set(this.modelManager.all.map((d) => d.id));
+    return Array.from(this.exportSelection).filter((id) => all.has(id));
+  }
+
+  private getSelectedExportMeshes(): THREE.Mesh[] {
+    return this.modelManager.getExportMeshes(this.getSelectedExportIds());
+  }
+
+  private updateExportEnabled(): void {
+    this.host.setExportEnabled(this.getSelectedExportMeshes().length > 0);
+  }
+
+  private onToggleModelExport(id: string, checked: boolean): void {
+    if (checked) this.exportSelection.add(id);
+    else this.exportSelection.delete(id);
+    this.renderModelPanel();
   }
 
   private onContourAction(action: ContourPanelAction): void {
@@ -374,6 +570,25 @@ export class V2Controller {
 
   private addContoursToModel(): void {
     const set = this.contourManager.contourSet;
+    // Overlapping contours (e.g. strokes drawn on top of each other) are
+    // merged automatically via boolean union instead of blocking the build.
+    if (!set.valid && set.errors.some((e) => e.includes('相交或重叠'))) {
+      const rings = set.contours
+        .filter((c) => !c.hidden && c.points.length >= 3)
+        .map((c) => c.points);
+      const repair = repairOverlappingContours(rings);
+      if (repair) {
+        this.contourManager.load(flatRepairContours(repair.polygons));
+        if (this.contourManager.contourSet.valid) {
+          this.notify(
+            '已自动合并重叠轮廓',
+            'success',
+            '检测到轮廓互相重叠，已按「画了即实体」的规则合并为有效区域。',
+            5000
+          );
+        }
+      }
+    }
     if (!set.valid) {
       this.notify('轮廓存在几何错误，已阻止建模', 'error', set.errors.join(' '), 6000);
       return;
@@ -404,51 +619,357 @@ export class V2Controller {
     }
   }
 
-  private onSpatialTool(action: SpatialToolAction): void {
-    switch (action) {
-      case 'startCapture':
-        void this.startCapture();
+  /** Repairs self-intersecting strokes that split into several regions; returns true on success. */
+  repairFromPolygons(polys: readonly RepairedPolygon[]): boolean {
+    const contours = flatRepairContours(polys);
+    if (contours.length === 0) return false;
+    const before = this.modelManager.count;
+    this.contourManager.load(contours);
+    this.addContoursToModel();
+    return this.modelManager.count > before;
+  }
+
+  private onToolbarAction(action: SpatialToolbarAction): void {
+    switch (action.type) {
+      case 'toggleCapture':
+        if (this.captureActive) this.stopCapture();
+        else void this.startCapture();
         break;
-      case 'stopCapture':
-        this.stopCapture();
-        break;
-      case 'spatialDrawing':
-        this.spatialTool = 'spatialDrawing';
-        this.spatialWorkspace.setToolActive('spatialDrawing');
-        break;
-      case 'eraser':
-        this.spatialTool = 'eraser';
-        this.spatialWorkspace.setToolActive('eraser');
-        break;
-      case 'undo':
-        if (this.spatialDrawing.strokes.undo()) this.syncSpatialMeshes();
-        break;
-      case 'redo':
-        if (this.spatialDrawing.strokes.redo()) this.syncSpatialMeshes();
-        break;
-      case 'clearSelected': {
-        const sel = this.spatialDrawing.strokes.selected;
-        if (sel && this.spatialDrawing.strokes.delete(sel.id)) this.syncSpatialMeshes();
-        else if (this.modelManager.selected) {
-          this.modelManager.delete(this.modelManager.selected.id);
-          this.syncSpatialMeshes();
-        }
+      case 'tool': {
+        this.activeTool = action.tool;
+        this.toolbar.setTool(action.tool);
+        if (action.tool !== 'select') this.overlay?.setCursorState(action.tool === 'draw' ? 'idle' : 'idle');
+        this.notify(
+          action.tool === 'draw' ? '绘制工具' : action.tool === 'select' ? '选择工具' : '擦除工具',
+          'info',
+          action.tool === 'draw'
+            ? '右手捏合落笔；平面锁定模式下沿草图平面画轮廓（支持孔洞）。'
+            : action.tool === 'select'
+              ? '指尖靠近笔画显示高亮，捏合或鼠标点击选中；Ctrl 多选。'
+              : '指尖捏合或鼠标点击删除命中的笔画。',
+          3500
+        );
         break;
       }
-      case 'clearAll':
-        this.spatialDrawing.strokes.clear();
-        this.syncSpatialMeshes();
+      case 'constraint': {
+        this.drawConstraint = action.constraint;
+        this.toolbar.setConstraint(action.constraint);
+        this.planeLocked = action.constraint === 'plane';
+        this.orientedPlane.setQuaternion(this.spatialController.frame.quaternion);
+        this.overlay?.setPlaneHelper(
+          action.constraint === 'plane' ? this.orientedPlane.quaternion : null,
+          this.planeLocked
+        );
+        this.toolbar.setPlaneLocked(this.planeLocked);
+        this.notify(
+          action.constraint === 'plane' ? '2D 平面绘图（锁定 XY 平面）' : '3D 立体绘图（自由空间）',
+          'success',
+          action.constraint === 'plane'
+            ? '右手捏合在当前坐标系的 XY 平面上画轮廓（可画孔洞）；左手抓轴旋转坐标轴可改变平面朝向，已画内容随坐标系一起转。'
+            : '右手捏合在三维空间画曲线（深度由掌宽估算）；左手抓轴旋转坐标轴，已画笔画随坐标系一起转。',
+          4500
+        );
         break;
-      case 'closeCurve': {
-        const stroke = this.spatialDrawing.strokes.selected;
-        if (stroke && this.spatialDrawing.strokes.closeSelected()) {
-          this.notify('已闭合当前空间曲线', 'success', '重新生成实体后将首尾相连。');
-        } else {
-          this.notify('无法闭合曲线', 'warning', '请先完成至少一条空间笔迹。');
+      }
+      case 'undo': {
+        if (this.drawConstraint === 'plane' && this.orientedContours.length > 0) {
+          this.orientedContours.pop();
+          this.notify('已撤销上一个平面轮廓', 'info');
+          break;
         }
+        if (this.strokeDoc.undo()) this.afterDocChange();
+        break;
+      }
+      case 'redo': {
+        if (this.strokeDoc.redo()) this.afterDocChange();
         break;
       }
     }
+  }
+
+  // ------------------------------------------------------------------
+  // V2.2 笔画数据 ↔ Mesh ↔ 模型 同步
+  // ------------------------------------------------------------------
+
+  /** 每次 strokeDoc 变更后：重建 Mesh、同步模型、刷新面板与历史按钮。 */
+  private afterDocChange(changedId?: string): void {
+    const editor = this.strokeEditor;
+    if (editor) {
+      if (changedId) editor.rebuild(changedId);
+      else editor.rebuildAll();
+    }
+    this.reconcileStrokeModels(changedId ? [changedId] : null);
+    this.pruneSelection();
+    this.applySelectionVisuals();
+    this.renderStrokePanel();
+    this.toolbar.setHistory(this.strokeDoc.canUndo, this.strokeDoc.canRedo);
+    this.updateExportEnabled();
+  }
+
+  /** 保证每条笔画都有对应模型文档；孤儿模型（笔画已删 / 文档已清）被移除，并同步导出勾选集合。 */
+  private reconcileStrokeModels(onlyIds?: readonly string[] | null): void {
+    const modelIds = new Set(this.modelManager.all.map((d) => d.id));
+    // 1. 清除孤儿：笔画不存在，或其后端模型文档已不存在（如「清空模型」/模型被删除）
+    for (const [strokeId, modelId] of Array.from(this.strokeModels)) {
+      if (strokeId.startsWith('plane-')) {
+        // 2D 平面轮廓实体由 rebuildOrientedModel 单独管理，不跟笔画记录走
+        if (!modelIds.has(modelId)) this.strokeModels.delete(strokeId);
+        continue;
+      }
+      const strokeExists = Boolean(this.strokeDoc.get(strokeId));
+      const modelExists = modelIds.has(modelId);
+      if (!strokeExists || !modelExists) {
+        if (modelExists) this.modelManager.delete(modelId);
+        this.strokeModels.delete(strokeId);
+      }
+    }
+    // 2. 为缺失模型的笔画重建（全量重建用于 undo/redo 恢复、坐标系旋转后烘焙）
+    for (const rec of this.strokeDoc.all) {
+      if (onlyIds && !onlyIds.includes(rec.id) && this.strokeModels.has(rec.id)) continue;
+      this.createModelForStroke(rec);
+    }
+    this.syncExportSelection();
+    if (this.mode === 'model') this.refreshModelPreview(false);
+    this.renderModelPanel();
+  }
+
+  /** 以笔画当前数据（含 transform 烘焙）生成/替换导出模型。 */
+  private createModelForStroke(rec: StrokeRecord): void {
+    const oldModelId = this.strokeModels.get(rec.id);
+    if (oldModelId) {
+      this.modelManager.delete(oldModelId);
+      this.strokeModels.delete(rec.id);
+    }
+    try {
+      const m = new THREE.Matrix4().compose(rec.transform.position, rec.transform.quaternion, rec.transform.scale);
+      const baked = rec.originalPoints.map((p) => p.clone().applyMatrix4(m));
+      const doc = this.modelManager.addSpatialTube(baked, {
+        diameterMm: rec.radius * 2,
+        radialSegments: this.spatialSettings.radialSegments,
+        smoothingLevel: 0,
+        closed: rec.closed
+      });
+      if (!doc.valid) {
+        this.modelManager.delete(doc.id);
+        return;
+      }
+      this.strokeModels.set(rec.id, doc.id);
+    } catch { /* 无效笔画跳过建模 */ }
+  }
+
+  /** 同步生成实时预览 Mesh 与导出模型（笔画完成时调用）。 */
+  private addStrokeFromPoints(points: readonly THREE.Vector3[], closed: boolean): StrokeRecord | null {
+    if (points.length < 2) return null;
+    const smoothed = smoothSpatialStroke(points, {
+      level: this.spatialSettings.smoothingLevel,
+      closed
+    }).smoothed;
+    const record: StrokeRecord = {
+      id: this.strokeDoc.nextId,
+      name: `Stroke ${this.strokeDoc.count + 1}`,
+      originalPoints: smoothed.map((p) => p.clone()),
+      radius: this.spatialSettings.tubeDiameterMm / 2,
+      color: '#4a90d9',
+      smoothingLevel: 0,
+      closed,
+      transform: {
+        position: new THREE.Vector3(),
+        quaternion: new THREE.Quaternion(),
+        scale: new THREE.Vector3(1, 1, 1)
+      },
+      visible: true,
+      locked: false,
+      groupId: null,
+      creationTimestamp: Date.now()
+    };
+    this.strokeDoc.add(record);
+    this.afterDocChange(record.id);
+    return record;
+  }
+
+  private deleteStroke(id: string): void {
+    const rec = this.strokeDoc.get(id);
+    if (!rec || rec.locked) {
+      if (rec?.locked) this.notify('笔画已锁定', 'warning', '先在属性面板解锁再删除。');
+      return;
+    }
+    const modelId = this.strokeModels.get(id);
+    this.strokeDoc.remove(id);
+    if (modelId) this.strokeModels.delete(id);
+    this.strokeEditor?.removeMesh(id);
+    if (modelId) { this.modelManager.delete(modelId); }
+    this.afterDocChange();
+  }
+
+  private setStrokeVisible(id: string, visible?: boolean): void {
+    const rec = this.strokeDoc.get(id);
+    if (!rec) return;
+    const next = visible ?? !rec.visible;
+    this.strokeDoc.update(id, { visible: next }, 'toggle visibility');
+    this.afterDocChange(id);
+  }
+
+  private setStrokeLocked(id: string, locked?: boolean): void {
+    const rec = this.strokeDoc.get(id);
+    if (!rec) return;
+    this.strokeDoc.update(id, { locked: locked ?? !rec.locked }, 'toggle lock');
+    this.afterDocChange(id);
+  }
+
+  private onStrokeListAction(action: 'groupSelected' | 'ungroupSelected' | 'deleteSelected'): void {
+    const ids = this.selection.ids;
+    if (ids.length === 0) {
+      this.notify('没有选中的笔画', 'warning');
+      return;
+    }
+    if (action === 'groupSelected') {
+      const gid = this.strokeDoc.group(ids);
+      if (gid) this.notify(`已成组 ${gid}`, 'success', `${ids.length} 条笔画可整体移动/旋转/缩放。`);
+    } else if (action === 'ungroupSelected') {
+      if (this.strokeDoc.ungroup(ids)) this.notify('已解除分组', 'info');
+    } else {
+      for (const id of Array.from(ids)) this.deleteStroke(id);
+    }
+    this.afterDocChange();
+  }
+
+  /** 面板参数修改：即时预览（commit=false）→ Mesh 层；提交 → 入撤销栈并重建模型。 */
+  private onStrokeParam(
+    id: string,
+    key: 'radius' | 'smoothingLevel' | 'px' | 'py' | 'pz' | 'rx' | 'ry' | 'rz' | 'sx' | 'sy' | 'sz',
+    value: number,
+    commit: boolean
+  ): void {
+    const rec = this.strokeDoc.get(id);
+    const mesh = this.strokeEditor?.meshOf(id);
+    if (!rec || !mesh || rec.locked) return;
+    if (key === 'radius' || key === 'smoothingLevel') {
+      if (!commit) return; // 管径/平滑度只在 change 时提交
+      if (key === 'radius') {
+        this.strokeDoc.update(id, { radius: Math.max(0.2, value / 2) }, 'tube diameter');
+      } else {
+        this.strokeDoc.update(id, { smoothingLevel: Math.max(0, Math.min(100, Math.round(value))) }, 'smoothing');
+      }
+      this.afterDocChange(id);
+      return;
+    }
+    // Transform 即时预览（Mesh 层），change 提交时入撤销栈并重建模型
+    this.applyTransformPreview(rec, mesh, key, value);
+    if (commit) {
+      this.strokeDoc.applyTransform(id, rec.transform, 'transform');
+      mesh.userData.draftEuler = undefined;
+      this.afterDocChange(id);
+    }
+  }
+
+  /** 把某个轴的值应用到笔画 Transform 并同步 Mesh（不入撤销栈）。 */
+  private applyTransformPreview(
+    rec: StrokeRecord,
+    mesh: THREE.Mesh,
+    key: 'px' | 'py' | 'pz' | 'rx' | 'ry' | 'rz' | 'sx' | 'sy' | 'sz',
+    value: number
+  ): void {
+    const t = rec.transform;
+    switch (key) {
+      case 'px': t.position.x = value; break;
+      case 'py': t.position.y = value; break;
+      case 'pz': t.position.z = value; break;
+      case 'rx': case 'ry': case 'rz': {
+        const e = (mesh.userData.draftEuler as THREE.Euler | undefined) ??
+          new THREE.Euler().setFromQuaternion(t.quaternion);
+        if (key === 'rx') e.x = THREE.MathUtils.degToRad(value);
+        if (key === 'ry') e.y = THREE.MathUtils.degToRad(value);
+        if (key === 'rz') e.z = THREE.MathUtils.degToRad(value);
+        mesh.userData.draftEuler = e;
+        t.quaternion.setFromEuler(e);
+        break;
+      }
+      case 'sx': t.scale.x = Math.max(0.05, value); break;
+      case 'sy': t.scale.y = Math.max(0.05, value); break;
+      case 'sz': t.scale.z = Math.max(0.05, value); break;
+    }
+    mesh.position.copy(t.position);
+    mesh.quaternion.copy(t.quaternion);
+    mesh.scale.copy(t.scale);
+  }
+
+  private onPropsAction(action: ObjectPropertyAction): void {
+    if (action.type === 'param') return;
+    const id = this.selection.ids[this.selection.ids.length - 1];
+    if (!id) return;
+    const rec = this.strokeDoc.get(id);
+    if (!rec) return;
+    if (action.type === 'delete') { this.deleteStroke(id); return; }
+    if (action.type === 'hide') { this.setStrokeVisible(id, undefined); return; }
+    if (action.type === 'toggleLock') { this.setStrokeLocked(id, undefined); return; }
+    if (action.type === 'duplicate') {
+      const copy: StrokeRecord = {
+        ...rec,
+        id: this.strokeDoc.nextId,
+        name: `${rec.name} 副本`,
+        originalPoints: rec.originalPoints.map((p) => p.clone()),
+        transform: {
+          position: rec.transform.position.clone().add(new THREE.Vector3(8, 0, 0)),
+          quaternion: rec.transform.quaternion.clone(),
+          scale: rec.transform.scale.clone()
+        },
+        locked: false,
+        creationTimestamp: Date.now()
+      };
+      this.strokeDoc.add(copy);
+      this.afterDocChange(copy.id);
+      this.selection.select(copy.id);
+    }
+  }
+
+  private onSelectionChange(ids: readonly string[]): void {
+    this.applySelectionVisuals();
+    this.renderStrokePanel();
+    const last = ids[ids.length - 1];
+    if (last) {
+      const rec = this.strokeDoc.get(last);
+      const mesh = this.strokeEditor?.meshOf(last);
+      if (rec && mesh) {
+        this.propsPanel.show({
+          record: rec,
+          position: mesh.position,
+          rotationDeg: new THREE.Vector3(
+            THREE.MathUtils.radToDeg(mesh.rotation.x),
+            THREE.MathUtils.radToDeg(mesh.rotation.y),
+            THREE.MathUtils.radToDeg(mesh.rotation.z)
+          ),
+          scale: mesh.scale
+        }, last);
+      }
+    } else {
+      this.propsPanel.clear();
+    }
+  }
+
+  private pruneSelection(): void {
+    const valid = this.selection.ids.filter((id) => this.strokeDoc.get(id));
+    if (valid.length !== this.selection.ids.length) this.selection.setIds(valid);
+  }
+
+  /** 选中笔画橙色高亮；未选中恢复记录色。 */
+  private applySelectionVisuals(): void {
+    const editor = this.strokeEditor;
+    if (!editor) return;
+    for (const rec of this.strokeDoc.all) {
+      const mesh = editor.meshOf(rec.id);
+      if (!mesh) continue;
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      if (!mat) continue;
+      const selected = this.selection.isSelected(rec.id);
+      mat.color.set(selected ? '#f6a54a' : rec.color);
+      mat.emissive.set(selected ? 0x33220e : 0x000000);
+    }
+  }
+
+  private renderStrokePanel(): void {
+    this.strokePanel.render(this.strokeDoc);
+    this.strokePanel.setSelected(this.selection.ids);
+    this.strokePanel.setHover(this.hoverStrokeId);
   }
 
   private onSpatialSettingChange<K extends keyof SpatialSettings>(key: K, value: SpatialSettings[K]): void {
@@ -502,35 +1023,49 @@ export class V2Controller {
         this.spatialDrawing.depthEstimator.resetCalibration();
         this.spatialSettingsPanel.setCalibration(this.spatialDrawing.depthEstimator.state, this.lastPalmWidth);
         break;
-      case 'recenter':
+      case 'recenter': {
+        const q = this.spatialController.frame.quaternion.clone();
+        const inv = q.clone().invert();
         this.spatialController.recenter();
+        if (1 - Math.abs(q.w) > 1e-9) {
+          // 笔画属于坐标系：坐标系归中时，已画内容一起转回初始方位
+          this.strokeDoc.rotateAll(inv, 'recenter coordinate frame');
+          this.afterDocChange();
+          if (this.orientedContours.length > 0 || this.strokeModels.has('plane-auto')) {
+            this.rebuildOrientedModel();
+          }
+        }
+        this.overlay?.setCoordinateFrame(this.spatialController.frame.quaternion);
         this.spatialPreview?.setCoordinateFrame(this.spatialController.frame.quaternion);
-        this.notify('坐标系已归中', 'info', '恢复初始 XYZ 方向，已有笔迹保持不变。');
+        this.notify('坐标系已归中', 'info', '恢复初始 XYZ 方向，已画内容随坐标系一起回到初始方位。');
         break;
+      }
     }
   }
 
   private onModelPanelAction(action: ModelPanelAction): void {
     switch (action) {
       case 'undoModel':
-        if (this.modelManager.undo()) { this.refreshModelPreview(); this.renderModelPanel(); }
+        if (this.modelManager.undo()) { this.refreshModelPreview(false); this.renderModelPanel(); }
         break;
       case 'redoModel':
-        if (this.modelManager.redo()) { this.refreshModelPreview(); this.renderModelPanel(); }
+        if (this.modelManager.redo()) { this.refreshModelPreview(false); this.renderModelPanel(); }
         break;
       case 'clearModels':
         this.modelManager.clear();
-        this.refreshModelPreview();
+        this.strokeModels.clear();
+        this.refreshModelPreview(false);
         this.renderModelPanel();
         break;
       case 'printCheck': {
-        const meshes = this.modelManager.getExportMeshes();
+        const ids = this.getSelectedExportIds();
+        const meshes = this.modelManager.getExportMeshes(ids);
         if (meshes.length === 0) {
-          this.modelPanel.setReport('没有可检查的有效模型。', false);
+          this.modelPanel.setReport('没有勾选可导出的有效模型（在模型列表中勾选要导出的模型）。', false);
           return;
         }
         try {
-          const result = this.modelManager.exportStl();
+          const result = this.modelManager.exportStl(undefined, ids);
           const t = result.topology;
           this.modelPanel.setReport(
             `打印检查 PASS · ${result.meshCount} 个模型 · ${t.triangleCount} 三角形\n` +
@@ -538,7 +1073,7 @@ export class V2Controller {
             `封闭 Watertight：${t.watertight ? '是' : '否'} · 边界边 ${t.boundaryEdges} · 非流形边 ${t.nonManifoldEdges} · 退化法线 ${t.degenerateNormals}`,
             t.valid
           );
-          this.notify('打印检查通过', 'success', '所有待导出模型均为封闭流形实体。');
+          this.notify('打印检查通过', 'success', '所有勾选导出的模型均为封闭流形实体。');
         } catch (err) {
           this.modelPanel.setReport(`打印检查失败：${(err as Error).message}`, false);
           this.notify('打印检查失败', 'error', (err as Error).message, 6000);
@@ -561,11 +1096,19 @@ export class V2Controller {
         return;
       }
     }
+    const tracker = await this.host.ensureTracker();
+    if (!tracker) {
+      this.captureActive = false;
+      this.toolbar.setCaptureState(false);
+      return;
+    }
     this.host.stopV1Capture();
     this.captureActive = true;
-    this.spatialWorkspace.setCaptureState(true);
+    this.toolbar.setCaptureState(true);
     this.spatialController.configure({ aspectRatio: cm.aspectRatio });
-    this.notify('双手识别已开始', 'success', '左手捏合旋转坐标系，松开锁定；右手捏合绘制空间曲线。');
+    const stream = this.host.getVideo().srcObject as MediaStream | null;
+    this.overlay?.setVideoSource(stream);
+    this.notify('双手识别已开始', 'success', '左手捏住 X / Y / Z 轴拖动旋转坐标系；右手捏合按当前工具执行。');
   }
 
   stopCapture(): void {
@@ -573,9 +1116,17 @@ export class V2Controller {
     this.captureActive = false;
     this.bimanual.reset();
     this.spatialDrawing.finishStroke();
-    this.spatialWorkspace.setCaptureState(false);
-    this.spatialPreview?.setPreviewLine(null);
-    this.notify('双手识别已结束', 'info', '已保留坐标系方位与已生成模型。');
+    // 若正抓到一半轴：先把这一段的旋转烘焙进笔画与模型，避免视觉位置与文档不一致
+    if (1 - Math.abs(this.frameDragDelta.w) > 1e-9) this.commitFrameRotation();
+    this.axisGrab.reset();
+    this.frameDragDelta.identity();
+    this.toolbar.setCaptureState(false);
+    this.overlay?.setPreviewLine(null);
+    this.overlay?.setCursor(null);
+    this.overlay?.setBrushTip(null);
+    this.overlay?.setHandStates(null, null);
+    this.overlay?.setAxisHighlight(null, false);
+    this.notify('双手识别已结束', 'info', '已保留坐标系方位与已绘制内容。');
   }
 
   /** Toggle oriented sketch mode inside the Sketch workspace. */
@@ -618,6 +1169,23 @@ export class V2Controller {
         { thicknessMm: this.host.getSettings().thicknessMm, name: '定向草图实体' }
       );
       if (!doc.valid) {
+        // Overlapping strokes on the sketch plane: merge via union and retry once.
+        const repair = repairOverlappingContours(this.orientedContours.map((c) => c.points));
+        if (repair) {
+          const repaired = this.modelManager.addOrientedSketch(
+            this.orientedPlane,
+            flatRepairContours(repair.polygons).map((c) => ({ id: c.id, points: c.points, closed: true })),
+            { thicknessMm: this.host.getSettings().thicknessMm, name: '定向草图实体' }
+          );
+          if (repaired.valid) {
+            this.orientedContours = [];
+            this.renderModelPanel();
+            this.setMode('model');
+            this.notify('定向草图已拉伸成立体', 'success', `重叠线条已自动合并；${repaired.validation!.triangleCount} 个三角形。`);
+            return;
+          }
+          this.modelManager.delete(repaired.id);
+        }
         this.modelManager.delete(doc.id);
         this.notify('定向草图建模失败', 'error', doc.error ?? '几何无效', 6000);
         return;
@@ -631,16 +1199,28 @@ export class V2Controller {
     }
   }
 
-  /** Unified STL export; returns true when V2 model manager handled it. */
+  /** Unified STL export（按三维模型面板勾选的子集导出）；返回 true 表示由 V2 处理。 */
   exportStl(): boolean {
-    const meshes = this.modelManager.getExportMeshes();
-    if (meshes.length === 0) return false;
+    this.syncExportSelection();
+    const ids = this.getSelectedExportIds();
+    const meshes = this.modelManager.getExportMeshes(ids);
+    if (meshes.length === 0) {
+      if (this.modelManager.count === 0 && this.mode !== 'model') return false;
+      this.notify(
+        '没有可导出的模型',
+        'warning',
+        this.modelManager.count === 0
+          ? '请先在「空间画布」画一些内容，再到「三维模型」中预览并导出。'
+          : '请在「三维模型」的模型列表中勾选至少一个有效模型。'
+      );
+      return true;
+    }
     try {
-      const result: StlGroupExportResult = this.modelManager.exportStl();
+      const result: StlGroupExportResult = this.modelManager.exportStl(undefined, ids);
       downloadStl(result.bytes, generateStlFilename());
       const t = result.topology;
       this.notify(
-        '已导出统一 STL',
+        '已导出所选 STL',
         'success',
         `${result.meshCount} 个模型 · ${t.triangleCount} 个三角形 · ` +
         `${t.bounds.width.toFixed(2)} × ${t.bounds.height.toFixed(2)} × ${t.bounds.depth.toFixed(2)} mm · 封闭 Watertight`,
@@ -650,6 +1230,86 @@ export class V2Controller {
     } catch (err) {
       this.notify('STL 导出失败', 'error', (err as Error).message, 0);
       return true;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // V2.3 左手抓轴：选择 / 旋转坐标系 / 已画笔画与模型联动
+  // ------------------------------------------------------------------
+
+  /** 每帧根据左手两指尖位置更新抓轴状态，并在抓取拖动时旋转坐标系。 */
+  private updateAxisGrab(left: BimanualState['left'], overlay: CameraOverlayWorkspace | null, nowMs: number): SpatialControllerStatus {
+    const frame = this.spatialController.frame;
+    const baseStatus: SpatialControllerStatus = { ...frame.status, detected: left.detected, controlActive: false };
+    if (!overlay) return baseStatus;
+    const origin = overlay.worldToScreen(new THREE.Vector3(0, 0, 0));
+    if (!origin) return baseStatus;
+    // 三轴端点用于命中判定（捏合点靠近哪根轴就抓哪根）
+    const endpoints = {} as Record<FrameAxis, { x: number; y: number } | null>;
+    const axes: FrameAxis[] = ['x', 'y', 'z'];
+    for (const axis of axes) {
+      const base = axis === 'x'
+        ? new THREE.Vector3(1, 0, 0)
+        : axis === 'y'
+          ? new THREE.Vector3(0, 1, 0)
+          : new THREE.Vector3(0, 0, 1);
+      endpoints[axis] = overlay.worldToScreen(base.applyQuaternion(frame.quaternion).normalize().multiplyScalar(FRAME_GIZMO_SIZE));
+    }
+    let thumb: { x: number; y: number } | null = null;
+    let index: { x: number; y: number } | null = null;
+    if (left.detected && left.landmarks && left.landmarks.length > 8) {
+      thumb = overlay.landmarkToScreen(left.landmarks[4].x, left.landmarks[4].y);
+      index = overlay.landmarkToScreen(left.landmarks[8].x, left.landmarks[8].y);
+    }
+    const res = this.axisGrab.update({
+      pinch: left.pinch.pinching,
+      thumb,
+      index,
+      origin,
+      endpoints,
+      timeSec: nowMs / 1000
+    });
+    if (res.delta) this.applyFrameRotationDelta(res.delta);
+    if (res.justReleased) this.commitFrameRotation();
+    overlay.setAxisHighlight(res.grabbedAxis ?? res.hoverAxis, res.grabbedAxis !== null);
+    return {
+      ...this.spatialController.frame.status,
+      detected: left.detected,
+      controlActive: res.grabbedAxis !== null
+    };
+  }
+
+  /** 抓轴拖动中的即时旋转：坐标系 + 已画笔画 Mesh + 平面辅助一起转（尚未写入文档）。 */
+  private applyFrameRotationDelta(delta: THREE.Quaternion): void {
+    const q = delta.clone().normalize();
+    this.frameDragDelta.premultiply(q).normalize();
+    const next = q.clone().multiply(this.spatialController.frame.quaternion).normalize();
+    this.spatialController.frame.setQuaternion(next);
+    this.overlay?.setCoordinateFrame(next);
+    const editor = this.strokeEditor;
+    if (editor) {
+      for (const rec of this.strokeDoc.all) {
+        const mesh = editor.meshOf(rec.id);
+        if (!mesh) continue;
+        mesh.position.applyQuaternion(q);
+        mesh.quaternion.premultiply(q).normalize();
+      }
+    }
+    this.orientedPlane.setQuaternion(next);
+    if (this.drawConstraint === 'plane') this.overlay?.setPlaneHelper(next, true);
+  }
+
+  /** 抓轴结束（松开）：把这一段累计旋转一次性烘焙进笔画文档，并重建网格与模型。 */
+  private commitFrameRotation(): void {
+    const R = this.frameDragDelta.clone();
+    this.frameDragDelta.identity();
+    const angle = 2 * Math.acos(Math.min(1, Math.abs(R.w)));
+    if (angle < 1e-5) return;
+    this.strokeDoc.rotateAll(R, 'rotate coordinate frame');
+    this.afterDocChange();
+    // 2D 平面轮廓实体也跟着坐标系转：按新平面朝向重建实体
+    if (this.orientedContours.length > 0 || this.strokeModels.has('plane-auto')) {
+      this.rebuildOrientedModel();
     }
   }
 
@@ -674,7 +1334,10 @@ export class V2Controller {
       const left = active ? state.left : { ...state.left, pinch: { ...NO_HAND_STATE, handDetected: state.left.detected } };
       const right = active ? state.right : { ...state.right, pinch: { ...NO_HAND_STATE, handDetected: state.right.detected } };
 
-      const controllerStatus = this.spatialController.update(left, now);
+      // 旧版「左手掌旋转控制」只保留给遗留的定向草图；空间画布改用抓轴交互。
+      let controllerStatus: SpatialControllerStatus = this.mode === 'spatial'
+        ? { ...this.spatialController.frame.status, detected: left.detected, controlActive: false }
+        : this.spatialController.update(left, now);
       const currentPalm = right.landmarks ?? right.worldLandmarks;
       if (currentPalm) {
         this.lastPalmWidth = palmWidth(currentPalm, cm.aspectRatio);
@@ -693,25 +1356,179 @@ export class V2Controller {
           },
           { maxJumpMmPerFrame: 25 }
         );
-        const drawStatus = this.spatialDrawing.update(right, this.spatialController.frame, now);
-        this.spatialPreview?.setCoordinateFrame(this.spatialController.frame.quaternion);
-        this.spatialPreview?.setCursor(drawStatus.tipWorld);
-        this.spatialPreview?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
-        if (drawStatus.strokeFinished) {
-          this.finalizeSpatialStroke(drawStatus.strokeFinished);
+        const overlay = this.overlay;
+        if (overlay) {
+          // 统一映射随视频分辨率 / 视口尺寸持续刷新
+          overlay.updateMapping(this.host.getVideo().videoWidth, this.host.getVideo().videoHeight);
+          overlay.setMirrored(settings.mirrorCamera);
+          overlay.setCoordinateFrame(this.spatialController.frame.quaternion);
+          // 2D 叠加层：骨架 + 双手捏合点光标（这是唯一把左右手状态喂给叠加层的地方）
+          overlay.setHandStates(active ? state.left : null, active ? state.right : null);
+          // 工作区边界盒与 z=0 可见区域一致（宽度随窗口宽高比自适应），
+          // 这样屏幕任意位置反投影出的笔画都落在盒子内。
+          const visW = overlay.visibleWidthAtZ0();
+          const boxKey = `${visW.toFixed(1)}:${this.spatialSettings.workspaceHeightMm}:${this.spatialSettings.workspaceDepthMm}:${overlay.viewportW().toFixed(0)}x${overlay.viewportH().toFixed(0)}`;
+          if (boxKey !== this.lastWorkspaceBoxKey) {
+            this.lastWorkspaceBoxKey = boxKey;
+            overlay.setWorkspaceBounds(new THREE.Vector3(
+              visW,
+              this.spatialSettings.workspaceHeightMm,
+              this.spatialSettings.workspaceDepthMm
+            ));
+            overlay.setCoordinateFrame(this.spatialController.frame.quaternion);
+          }
         }
+        // 左手：拇指+食指捏住 X / Y / Z 轴拖动 → 相对旋转坐标系（原点锁定，三轴整体联动）
+        controllerStatus = this.updateAxisGrab(left, overlay, now);
+
+        // 2D 模式：当前坐标系的 XY 平面即绘图平面，随坐标轴旋转实时跟随
+        if (this.drawConstraint === 'plane' && this.activeTool === 'draw') {
+          this.planeLocked = true;
+          this.orientedPlane.setQuaternion(this.spatialController.frame.quaternion);
+          overlay?.setPlaneHelper(this.orientedPlane.quaternion, true);
+          this.toolbar.setPlaneLocked(true);
+        } else {
+          overlay?.setPlaneHelper(null, false);
+        }
+
+        const wasPinching = this.rightPinchActive;
+        this.rightPinchActive = right.pinch.pinching;
+
+        if (this.activeTool === 'draw') {
+          if (this.drawConstraint === 'free') {
+            // 自由 3D 笔画：笔尖 = 拇指+食指中点；先平滑屏幕位置与深度，再用相机射线反投影。
+            // 这样笔迹在屏幕上贴住指尖（深度抖动不再造成透视拉歪），且白点始终跟着手走。
+            const tipNorm = right.detected ? pinchTip(right.landmarks) : null;
+            const tipScreen = tipNorm && overlay ? overlay.landmarkToScreen(tipNorm.x, tipNorm.y) : null;
+            const drawStatus = this.spatialDrawing.update(right, this.screenAlignedFrame, now, {
+              screenTip: tipScreen,
+              unprojectAtDepth: overlay ? (s, z) => overlay.unprojectScreenAtZ(s.x, s.y, z) : undefined
+            });
+            // 画笔白点由 2D 叠加层按屏幕坐标绘制（始终在最上层、贴住双指交汇处）
+            overlay?.setCursor(null);
+            overlay?.setBrushTip(drawStatus.tipScreen);
+            overlay?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
+            overlay?.setCursorState(drawStatus.drawing ? 'drawing' : 'idle');
+            if (drawStatus.strokeFinished) {
+              this.finalizeSpatialStroke(drawStatus.strokeFinished);
+            }
+            if (now - this.lastUiUpdate > 150) {
+              this.lastUiUpdate = now;
+              this.handStatus.update(left, right, controllerStatus, drawStatus.depthMm, drawStatus.outOfBounds);
+              this.setSpatialHud(
+                left, right, controllerStatus,
+                drawStatus.drawing ? '右手：绘制中' : '右手：捏合画线',
+                drawStatus.tipWorld
+                  ? `指尖 (${drawStatus.tipWorld.x.toFixed(1)}, ${drawStatus.tipWorld.y.toFixed(1)}, ${drawStatus.tipWorld.z.toFixed(1)}) mm · 深度 ≈ ${drawStatus.depthMm?.toFixed(1)} mm（估算）`
+                  : '指尖 —',
+                drawStatus.outOfBounds
+              );
+              this.spatialSettingsPanel.setCalibration(this.spatialDrawing.depthEstimator.state, this.lastPalmWidth);
+            }
+          } else {
+            // 平面约束：右手经「屏幕坐标（拇指+食指中点，平滑后）→ 射线 → 平面求交」在锁定平面上绘图
+            let tipScreen: { x: number; y: number } | null = null;
+            if (right.detected && right.landmarks && overlay) {
+              const tipNorm = pinchTip(right.landmarks);
+              if (tipNorm) tipScreen = overlay.landmarkToScreen(tipNorm.x, tipNorm.y);
+            }
+            // 捏合状态（丢帧宽限期内仍为 true）决定轮廓的开合；短暂丢帧只暂停采点，不提前收笔
+            const pinching = right.pinch.pinching;
+            const drawing = pinching && (tipScreen !== null || this.orientedCurrent.length > 0);
+            let brushTipScreen: { x: number; y: number } | null = null;
+            if (pinching && !wasPinching) {
+              this.orientedCurrent = [];
+              this.planeTipFilter.reset(); // 新轮廓：首点用原始位置，不继承上一笔的滤波状态
+            }
+            if (pinching && tipScreen) {
+              const smooth = this.planeTipFilter.filter(tipScreen.x, tipScreen.y, now / 1000);
+              this.planeTipScreen = { x: smooth.x, y: smooth.y };
+              brushTipScreen = this.planeTipScreen;
+              const local = this.planePointFromScreen(this.planeTipScreen.x, this.planeTipScreen.y);
+              if (local) {
+                const prev = this.orientedCurrent[this.orientedCurrent.length - 1];
+                if (!prev || Math.hypot(local.x - prev.x, local.y - prev.y) > 1.2) {
+                  this.orientedCurrent.push(local);
+                }
+              }
+            } else if (!pinching) {
+              this.planeTipScreen = null;
+              this.planeTipFilter.reset();
+              if (wasPinching && this.orientedCurrent.length >= 3) {
+                this.finishPlaneContour();
+              } else if (wasPinching) {
+                this.orientedCurrent = [];
+              }
+            }
+            // 平面轮廓实时预览（把局部 2D 点转回世界坐标）
+            overlay?.setPreviewLine(
+              this.orientedCurrent.length >= 2
+                ? this.orientedCurrent.map((p) => this.orientedPlane.toWorld(new THREE.Vector3(p.x, p.y, 0)))
+                : null
+            );
+            overlay?.setCursor(null);
+            overlay?.setBrushTip(brushTipScreen);
+            overlay?.setCursorState(drawing ? 'drawing' : 'idle');
+            if (now - this.lastUiUpdate > 150) {
+              this.lastUiUpdate = now;
+              this.handStatus.update(left, right, controllerStatus, null, false);
+              this.setSpatialHud(
+                left, right, controllerStatus,
+                drawing ? '右手：平面绘制中' : '右手：就绪',
+                `平面轮廓点 ${this.orientedCurrent.length} · 已记录轮廓 ${this.orientedContours.length}`,
+                false
+              );
+              this.spatialSettingsPanel.setCalibration(this.spatialDrawing.depthEstimator.state, this.lastPalmWidth);
+            }
+          }
+        } else if (this.activeTool === 'select' || this.activeTool === 'erase') {
+          // 选择 / 擦除：捏合点（拇指+食指中点）屏幕坐标 → hitTest
+          let tipScreen: { x: number; y: number } | null = null;
+          if (right.detected && right.landmarks && overlay) {
+            const tipNorm = pinchTip(right.landmarks);
+            if (tipNorm) tipScreen = overlay.landmarkToScreen(tipNorm.x, tipNorm.y);
+          }
+          overlay?.setCursor(null);
+          overlay?.setBrushTip(null);
+          let hitId: string | null = null;
+          if (tipScreen) {
+            hitId = this.hitTestAtScreen(tipScreen.x, tipScreen.y)?.strokeId ?? null;
+          }
+          this.setHoverStroke(hitId);
+          overlay?.setCursorState(hitId ? (this.activeTool === 'select' ? 'hover' : 'lost') : 'idle');
+          if (this.activeTool === 'select') {
+            if (right.pinch.pinching && !wasPinching && hitId) {
+              this.selection.click(hitId, 'replace', this.strokeDoc.all.map((r) => r.id));
+            }
+          } else if (right.pinch.pinching && !wasPinching && hitId) {
+            this.deleteStroke(hitId);
+          }
+          if (now - this.lastUiUpdate > 150) {
+            this.lastUiUpdate = now;
+            this.handStatus.update(left, right, controllerStatus, null, false);
+            const statusText = hitId
+              ? `${this.activeTool === 'select' ? 'Hover' : 'Erase'}: ${this.strokeDoc.get(hitId)?.name ?? hitId}`
+              : this.activeTool === 'select' ? '指尖靠近笔画以高亮 · 捏合选中' : '捏合删除命中的笔画';
+            this.setSpatialHud(left, right, controllerStatus,
+              this.activeTool === 'select' ? '右手：选择' : '右手：擦除', statusText, false);
+          }
+        }
+
         if (now - this.lastUiUpdate > 150) {
-          this.lastUiUpdate = now;
-          this.spatialWorkspace.handStatus.update(
-            left, right, controllerStatus, drawStatus.depthMm, drawStatus.outOfBounds
-          );
-          this.spatialWorkspace.setHud(
-            drawStatus.tipWorld
-              ? `右手食指尖：(${drawStatus.tipWorld.x.toFixed(1)}, ${drawStatus.tipWorld.y.toFixed(1)}, ${drawStatus.tipWorld.z.toFixed(1)}) mm · 深度 ≈ ${drawStatus.depthMm?.toFixed(1)} mm（估算）`
-              : '右手食指尖：—',
-            drawStatus.outOfBounds
-          );
-          this.spatialSettingsPanel.setCalibration(this.spatialDrawing.depthEstimator.state, this.lastPalmWidth);
+          const grabbedAxis = this.axisGrab.grabbedAxis;
+          const hoverAxis = this.axisGrab.hoverAxis;
+          this.spatialWorkspaceBadge.textContent = !this.captureActive
+            ? '双手识别未开始 · 点左侧「开始双手识别」'
+            : !left.detected
+              ? '未检测到左手 — 拇指与食指捏住 X / Y / Z 轴即可抓取并拖动旋转'
+              : grabbedAxis
+                ? `已抓住 ${grabbedAxis.toUpperCase()} 轴 · 任意方向拖动（上下左右/推拉都可立体旋转）· 原点锁定 · 松开结束`
+                : hoverAxis
+                  ? `${hoverAxis.toUpperCase()} 轴已高亮 · 保持捏合即可抓住拖动`
+                  : this.drawConstraint === 'plane'
+                    ? '2D · 锁定 XY 平面（随坐标轴旋转）· 右手捏合画轮廓，左手抓轴改平面朝向'
+                    : '3D 自由空间 · 右手捏合画曲线；左手捏住 X / Y / Z 轴拖动旋转坐标系';
+          this.spatialWorkspaceBadge.classList.toggle('active', Boolean(grabbedAxis));
         }
       } else if (this.orientedSketchActive) {
         this.updateOrientedSketch(right, now, settings.mirrorCamera);
@@ -748,58 +1565,167 @@ export class V2Controller {
     void now;
   }
 
-  private finalizeSpatialStroke(stroke: { points: THREE.Vector3[]; closed: boolean; radius: number }): void {
+  // ------------------------------------------------------------------
+  // V2.2 空间画布辅助
+  // ------------------------------------------------------------------
+
+  private setSpatialHud(
+    left: BimanualState['left'],
+    right: BimanualState['right'],
+    controllerStatus: { controlActive: boolean },
+    rightPart: string,
+    tipText: string,
+    warn: boolean
+  ): void {
+    const leftPart = !left.detected ? '左手：未检测到' : controllerStatus.controlActive ? '左手：旋转中' : '左手：就绪';
+    this.hudEl.textContent = `${leftPart} · ${rightPart}\n${tipText}`;
+    this.hudEl.classList.toggle('warn', warn);
+    void right;
+  }
+
+  /** 屏幕 CSS 像素 → 当前草图平面上一点（射线求交 → 平面局部 2D）。 */
+  private planePointFromScreen(px: number, py: number): Point2D | null {
+    const overlay = this.overlay;
+    if (!overlay) return null;
+    const ray = overlay.rayFromScreen(px, py);
+    const plane = new THREE.Plane(this.orientedPlane.normal.clone(), 0);
+    const hit = new THREE.Vector3();
+    if (!ray.ray.intersectPlane(plane, hit)) return null;
+    return this.orientedPlane.projectToLocal2D(hit);
+  }
+
+  /** 结束当前平面轮廓；有 1 个以上轮廓时自动拉伸为实体（支持孔洞）。 */
+  private finishPlaneContour(): void {
+    this.orientedContours.push({
+      id: `P${this.orientedContours.length + 1}`,
+      points: this.orientedCurrent.slice()
+    });
+    this.orientedCurrent = [];
+    this.notify(`已记录第 ${this.orientedContours.length} 个平面轮廓`, 'success', '继续画孔洞或其他轮廓；每完成一笔自动重建成实体。');
+    this.rebuildOrientedModel();
+  }
+
+  /** 用已记录的全部平面轮廓（外轮廓 + 孔洞）重建定向实体。 */
+  private rebuildOrientedModel(): void {
+    // 先移除上一次的平面实体
+    for (const [strokeId, modelId] of Array.from(this.strokeModels)) {
+      if (strokeId.startsWith('plane-')) {
+        this.modelManager.delete(modelId);
+        this.strokeModels.delete(strokeId);
+      }
+    }
+    if (this.orientedContours.length === 0) return;
     try {
-      const smoothed = smoothSpatialStroke(stroke.points, {
-        level: this.spatialSettings.smoothingLevel,
-        closed: stroke.closed
-      }).smoothed;
-      const doc = this.modelManager.addSpatialTube(smoothed, {
-        diameterMm: this.spatialSettings.tubeDiameterMm,
-        radialSegments: this.spatialSettings.radialSegments,
-        smoothingLevel: 0,
-        closed: stroke.closed
-      });
+      const doc = this.modelManager.addOrientedSketch(
+        this.orientedPlane,
+        this.orientedContours.map((c) => ({ id: c.id, points: c.points, closed: true })),
+        { thicknessMm: this.host.getSettings().thicknessMm, name: '平面锁定实体' }
+      );
       if (!doc.valid) {
+        // 重叠轮廓：union 修复后重试一次（保留孔洞语义）
+        const repair = repairOverlappingContours(this.orientedContours.map((c) => c.points));
         this.modelManager.delete(doc.id);
-        this.notify('空间笔迹实体化失败', 'error', doc.error ?? '几何无效', 5000);
+        if (repair) {
+          const repaired = this.modelManager.addOrientedSketch(
+            this.orientedPlane,
+            flatRepairContours(repair.polygons).map((c) => ({ id: c.id, points: c.points, closed: true })),
+            { thicknessMm: this.host.getSettings().thicknessMm, name: '平面锁定实体' }
+          );
+          if (repaired.valid) {
+            this.strokeModels.set('plane-auto', repaired.id);
+            this.refreshModelPreview();
+            this.renderModelPanel();
+            this.updateExportEnabled();
+            this.notify('平面轮廓已拉伸成实体', 'success', `重叠线条已自动合并；${repaired.validation!.triangleCount} 个三角形。`);
+            return;
+          }
+          this.modelManager.delete(repaired.id);
+        }
+        this.notify('平面轮廓建模失败', 'error', doc.error ?? '几何无效', 6000);
         return;
       }
-      this.syncSpatialMeshes();
-      this.notify('已生成空间曲线实体', 'success', `${doc.validation!.triangleCount} 个三角形 · Watertight 封闭端盖。`);
+      this.strokeModels.set('plane-auto', doc.id);
+      this.refreshModelPreview();
+      this.renderModelPanel();
+      this.updateExportEnabled();
+      this.notify('平面轮廓已拉伸成实体', 'success', `沿草图平面法线拉伸，${doc.validation!.triangleCount} 个三角形 · Watertight。`);
     } catch (err) {
-      this.notify('空间笔迹实体化失败', 'error', (err as Error).message, 5000);
+      this.notify('平面轮廓建模失败', 'error', (err as Error).message, 6000);
     }
   }
 
-  private syncSpatialMeshes(): void {
-    this.spatialPreview?.setMeshes(this.modelManager.getExportMeshes());
+  /** 屏幕像素处的笔画命中（Raycaster 优先 + 屏幕投影距离容差）。 */
+  private hitTestAtScreen(px: number, py: number, tolerancePx = 15): { strokeId: string; distancePx: number } | null {
+    const overlay = this.overlay;
+    const editor = this.strokeEditor;
+    if (!overlay || !editor) return null;
+    const ndc = overlay.screenToNdc(px, py);
+    return editor.hitTest(ndc, overlay.camera, tolerancePx, overlay.viewportW(), overlay.viewportH(), (p) => overlay.worldToScreen(p));
   }
 
-  private refreshModelPreview(): void {
-    const preview = this.host.getPreview3D();
+  private setHoverStroke(id: string | null): void {
+    if (this.hoverStrokeId === id) return;
+    this.hoverStrokeId = id;
+    this.strokeEditor?.setHover(id);
+    this.strokePanel.setHover(id);
+  }
+
+  private finalizeSpatialStroke(stroke: { points: THREE.Vector3[]; closed: boolean; radius: number }): void {
+    const rec = this.addStrokeFromPoints(stroke.points, stroke.closed);
+    if (!rec) {
+      this.notify('空间笔迹过短', 'warning', '笔画至少需要 2 个有效点。');
+      return;
+    }
+    const modelId = this.strokeModels.get(rec.id);
+    const tri = modelId ? this.modelManager.all.find((d) => d.id === modelId)?.validation?.triangleCount : null;
+    this.notify(
+      `已记录 ${rec.name}`,
+      'success',
+      tri ? `实体 ${tri} 个三角形 · Watertight 封闭端盖。可在笔画列表中选择编辑。` : '笔画已加入列表（几何无效时暂不建模）。',
+      4000
+    );
+  }
+
+
+  /**
+   * 刷新「三维模型」tab 的 3D 预览（显示全部有效模型，选中模型高亮）。
+   * @param refit 是否自动重新框选视角（进入模型 tab 时 true；列表内切换时 false 保留用户视角）
+   */
+  private refreshModelPreview(refit = false): void {
+    if (this.mode !== 'model') return;
+    const preview = this.host.getPreview3D() ?? this.host.ensurePreview3D();
     if (!preview) return;
-    const meshes = this.modelManager.getExportMeshes();
+    const meshes = this.modelManager.getExportMeshes(undefined, this.modelManager.selected?.id ?? null);
     if (meshes.length > 0) {
-      preview.setMeshes(meshes);
+      preview.setMeshes(meshes, refit);
     } else {
       preview.clearMesh();
     }
   }
 
+  /** 外部（main.ts）订阅的刷新入口：宿主尺寸/布局变化后重绘模型预览。 */
+  refreshPreview(): void {
+    if (this.mode === 'model') this.refreshModelPreview(false);
+  }
+
   private bindSpatialMouse(): void {
     const container = byId('spatialViewport');
+    const toScreen = (event: PointerEvent): { x: number; y: number } | null => {
+      const overlay = this.overlay;
+      if (!overlay) return null;
+      const rect = container.getBoundingClientRect();
+      return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    };
     const toWorld = (event: PointerEvent): THREE.Vector3 | null => {
-      const preview = this.spatialPreview;
-      if (!preview) return null;
-      const rect = preview.renderer.domElement.getBoundingClientRect();
-      const ndc = new THREE.Vector2(
-        ((event.clientX - rect.left) / rect.width) * 2 - 1,
-        -((event.clientY - rect.top) / rect.height) * 2 + 1
-      );
-      const ray = new THREE.Raycaster();
-      ray.setFromCamera(ndc, preview.activeCamera);
-      const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+      const overlay = this.overlay;
+      if (!overlay) return null;
+      const s = toScreen(event);
+      if (!s) return null;
+      const ray = overlay.rayFromScreen(s.x, s.y);
+      const planeNormal = this.drawConstraint === 'plane'
+        ? this.orientedPlane.normal.clone()
+        : new THREE.Vector3(0, 0, 1);
+      const plane = new THREE.Plane(planeNormal, 0);
       const hit = new THREE.Vector3();
       if (!ray.ray.intersectPlane(plane, hit)) return null;
       const halfW = this.spatialSettings.workspaceWidthMm / 2;
@@ -811,36 +1737,80 @@ export class V2Controller {
       return hit;
     };
     container.addEventListener('pointerdown', (e) => {
-      if (this.spatialTool === 'eraser') {
-        const sel = this.modelManager.selected;
-        if (sel) {
-          this.modelManager.delete(sel.id);
-          this.syncSpatialMeshes();
-          this.renderModelPanel();
-        }
+      const s = toScreen(e);
+      if (!s) return;
+      if (this.activeTool === 'select') {
+        const hit = this.hitTestAtScreen(s.x, s.y);
+        const mode = e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'range' : 'replace';
+        if (hit) this.selection.click(hit.strokeId, mode, this.strokeDoc.all.map((r) => r.id));
+        else if (mode === 'replace') this.selection.select(null);
         return;
       }
+      if (this.activeTool === 'erase') {
+        const hit = this.hitTestAtScreen(s.x, s.y);
+        if (hit) this.deleteStroke(hit.strokeId);
+        return;
+      }
+      // Draw：鼠标备用绘图仅在「双手识别未开始」时可用；识别中画笔只由右手手指执行
+      if (this.captureActive) return;
       const p = toWorld(e);
       if (!p) return;
-      this.mouseDrawing = true;
-      this.spatialDrawing.strokes.appendPoint(p, e.timeStamp);
-      this.spatialPreview?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
+      if (this.drawConstraint === 'plane') {
+        this.mousePlaneDrawing = true;
+        const local = this.orientedPlane.projectToLocal2D(p);
+        this.orientedCurrent = this.orientedCurrent.length === 0 ? [] : this.orientedCurrent;
+        const prev = this.orientedCurrent[this.orientedCurrent.length - 1];
+        if (!prev || Math.hypot(local.x - prev.x, local.y - prev.y) > 1.5) this.orientedCurrent.push(local);
+        this.overlay?.setPreviewLine(
+          this.orientedCurrent.map((q) => this.orientedPlane.toWorld(new THREE.Vector3(q.x, q.y, 0)))
+        );
+      } else {
+        this.mouseDrawing = true;
+        this.spatialDrawing.strokes.appendPoint(p, e.timeStamp);
+        this.overlay?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
+      }
       try { (e.target as HTMLElement).setPointerCapture(e.pointerId); } catch { /* ignore */ }
     });
     container.addEventListener('pointermove', (e) => {
+      const s = toScreen(e);
+      if (!s) return;
+      if (this.activeTool === 'select') {
+        const hit = this.hitTestAtScreen(s.x, s.y);
+        this.setHoverStroke(hit?.strokeId ?? null);
+        return;
+      }
+      if (this.mousePlaneDrawing) {
+        const p = toWorld(e);
+        if (!p) return;
+        const local = this.orientedPlane.projectToLocal2D(p);
+        const prev = this.orientedCurrent[this.orientedCurrent.length - 1];
+        if (prev && Math.hypot(local.x - prev.x, local.y - prev.y) <= 1.5) return;
+        this.orientedCurrent.push(local);
+        this.overlay?.setPreviewLine(
+          this.orientedCurrent.map((q) => this.orientedPlane.toWorld(new THREE.Vector3(q.x, q.y, 0)))
+        );
+        return;
+      }
       if (!this.mouseDrawing) return;
       const p = toWorld(e);
       if (!p) return;
       const prev = this.spatialDrawing.strokes.current?.points;
       if (prev && prev.length > 0 && prev[prev.length - 1].distanceTo(p) < 1.2) return;
       this.spatialDrawing.strokes.appendPoint(p, e.timeStamp);
-      this.spatialPreview?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
+      this.overlay?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
     });
     const end = () => {
+      if (this.mousePlaneDrawing) {
+        this.mousePlaneDrawing = false;
+        this.overlay?.setPreviewLine(null);
+        if (this.orientedCurrent.length >= 3) this.finishPlaneContour();
+        else this.orientedCurrent = [];
+        return;
+      }
       if (!this.mouseDrawing) return;
       this.mouseDrawing = false;
       const finished = this.spatialDrawing.finishStroke();
-      this.spatialPreview?.setPreviewLine(null);
+      this.overlay?.setPreviewLine(null);
       if (finished) this.finalizeSpatialStroke(finished);
     };
     container.addEventListener('pointerup', end);

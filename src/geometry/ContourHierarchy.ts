@@ -36,6 +36,11 @@ export function pointInPolygon(p: Point2D, polygon: readonly Point2D[], eps = 1e
   return inside ? 'inside' : 'outside';
 }
 
+/**
+ * Segment intersection that treats two contours merely touching at a shared
+ * corner point as NOT intersecting (common after boolean-union repair), while
+ * real crossings, collinear overlaps and T-junctions still count.
+ */
 function segmentsIntersect(a: Point2D, b: Point2D, c: Point2D, d: Point2D, eps: number): boolean {
   const o1 = cross(a, b, c);
   const o2 = cross(a, b, d);
@@ -45,8 +50,23 @@ function segmentsIntersect(a: Point2D, b: Point2D, c: Point2D, d: Point2D, eps: 
       ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
     return true;
   }
-  return onSegment(c, a, b, eps) || onSegment(d, a, b, eps) ||
-    onSegment(a, c, d, eps) || onSegment(b, c, d, eps);
+  // Collinear overlap with positive length is a genuine intersection.
+  const collinearAB = Math.abs(cross(a, b, c)) <= eps && Math.abs(cross(a, b, d)) <= eps;
+  if (collinearAB && onSegment(c, a, b, eps) && onSegment(d, a, b, eps)) {
+    const lo = Math.max(Math.min(a.x, b.x), Math.min(c.x, d.x));
+    const hi = Math.min(Math.max(a.x, b.x), Math.max(c.x, d.x));
+    if (hi - lo > eps) return true;
+    const loY = Math.max(Math.min(a.y, b.y), Math.min(c.y, d.y));
+    const hiY = Math.min(Math.max(a.y, b.y), Math.max(c.y, d.y));
+    if (hiY - loY > eps) return true;
+  }
+  // T-junction: an endpoint strictly inside the interior of the other segment.
+  const interior = (p: Point2D, u: Point2D, v: Point2D): boolean =>
+    onSegment(p, u, v, eps) &&
+    pointSegmentDistance(p, u, u) > eps &&
+    pointSegmentDistance(p, v, v) > eps;
+  return interior(c, a, b) || interior(d, a, b) ||
+    interior(a, c, d) || interior(b, c, d);
 }
 
 /** True when any edge of two contours touches or crosses. */

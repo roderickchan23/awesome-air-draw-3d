@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { smoothSpatialStroke } from '../spatial/SpatialSmoothing';
+import { densifyCorners3d, smoothSpatialStroke } from '../spatial/SpatialSmoothing';
 import { validateBufferGeometry } from './ModelValidator';
 
 export interface SpatialTubeOptions {
@@ -59,10 +59,12 @@ export function buildSpatialTube(
   const path = dedupe(smoothed, 0.05);
   if (path.length < 2) throw new Error('平滑后的空间笔迹退化，无法生成实体。');
 
-  const curve = new THREE.CatmullRomCurve3(path, closed, 'centripetal');
+  // 硬拐角两侧加密（0.7mm）：Catmull-Rom 中心线在拐角处急转，锐角/直角保持尖锐不被抹圆
+  const centerline = densifyCorners3d(path, closed, 0.7);
+  const curve = new THREE.CatmullRomCurve3(centerline, closed, 'centripetal');
   const tubularSegments = Math.min(
     options.maxTubularSegments ?? 600,
-    Math.max(8, path.length * 2)
+    Math.max(8, centerline.length * 2)
   );
   const frames = curve.computeFrenetFrames(tubularSegments, closed);
   const ringCount = closed ? tubularSegments : tubularSegments + 1;

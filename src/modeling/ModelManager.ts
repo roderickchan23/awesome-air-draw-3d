@@ -17,7 +17,17 @@ export class ModelManager {
   private redoStack: ModelSnapshot[] = [];
   private selectedId: string | null = null;
   private counter = 0;
-  private readonly exportMaterial = new THREE.MeshStandardMaterial();
+  private readonly exportMaterial = new THREE.MeshStandardMaterial({
+    color: 0x4a90d9,
+    metalness: 0.12,
+    roughness: 0.55
+  });
+  private readonly highlightMaterial = new THREE.MeshStandardMaterial({
+    color: 0xf6a54a,
+    metalness: 0.12,
+    roughness: 0.55,
+    emissive: 0x2a1a08
+  });
 
   get all(): readonly ModelDocument[] {
     return this.documents;
@@ -180,20 +190,27 @@ export class ModelManager {
     this.selectedId = snap.selectedId;
   }
 
-  /** Only genuine, valid model meshes — never helpers, grid or axes. */
-  getExportMeshes(): THREE.Mesh[] {
+  /**
+   * Only genuine, valid model meshes — never helpers, grid or axes.
+   * @param ids 可选：仅导出/预览这些文档（如前端勾选的导出子集）；缺省 = 全部有效模型。
+   * @param highlightId 可选：该文档使用选中高亮材质（仅用于预览）。
+   */
+  getExportMeshes(ids?: readonly string[] | null, highlightId?: string | null): THREE.Mesh[] {
+    const allow = ids ? new Set(ids) : null;
     return this.documents
-      .filter((d) => d.valid && d.geometry)
+      .filter((d) => d.valid && d.geometry && (!allow || allow.has(d.id)))
       .map((d) => {
-        const mesh = new THREE.Mesh(d.geometry!, this.exportMaterial);
+        const material = highlightId && d.id === highlightId ? this.highlightMaterial : this.exportMaterial;
+        const mesh = new THREE.Mesh(d.geometry!, material);
         mesh.name = d.name;
+        mesh.userData.modelId = d.id;
         mesh.updateMatrixWorld(true);
         return mesh;
       });
   }
 
-  exportStl(expected?: ExpectedDimensions): StlGroupExportResult {
-    const meshes = this.getExportMeshes();
+  exportStl(expected?: ExpectedDimensions, ids?: readonly string[] | null): StlGroupExportResult {
+    const meshes = this.getExportMeshes(ids);
     return exportGroupBinaryStl(meshes, expected);
   }
 
@@ -201,6 +218,7 @@ export class ModelManager {
     for (const d of this.documents) d.dispose();
     this.documents = [];
     this.exportMaterial.dispose();
+    this.highlightMaterial.dispose();
   }
 }
 

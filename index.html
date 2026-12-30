@@ -11,11 +11,10 @@
       <header class="topbar">
         <div class="brand">
           <span class="brand-mark">AIRDRAW</span><span class="brand-3d">3D</span>
-          <span class="brand-sub">v2.0</span>
+          <span class="brand-sub">v2.2</span>
         </div>
         <nav class="mode-nav" id="modeNav" aria-label="工作模式">
-          <button data-mode="sketch" class="active">平面草图</button>
-          <button data-mode="spatial">空间绘画</button>
+          <button data-mode="spatial" class="active">空间画布</button>
           <button data-mode="model">三维模型</button>
         </nav>
         <nav class="step-nav hidden" id="stepNav">
@@ -25,10 +24,7 @@
         <div class="top-status">
           <span class="chip" id="chipLeftHand">左手：—</span>
           <span class="chip" id="chipRightHand">右手：—</span>
-          <span class="chip" id="chipCapture">识别：未开始</span>
           <span class="chip" id="chipCamera">摄像头：关闭</span>
-          <span class="chip" id="chipHand">手部：—</span>
-          <span class="chip chip-project">AirDraw3D</span>
           <button class="btn btn-export" id="topExport" disabled>导出 STL</button>
         </div>
       </header>
@@ -44,8 +40,13 @@
                 <h1 id="cameraViewTitle">画一个平面图形</h1>
               </div>
               <div class="view-actions">
-                <button class="btn" id="btnToggleContours" data-action="toggleContours">多轮廓 / 孔洞</button>
-                <button class="btn" id="btnOrientedSketch" data-action="toggleOrientedSketch">定向草图（左手定向）</button>
+                <details class="menu-more">
+                  <summary>更多 ▾</summary>
+                  <div class="menu-items">
+                    <button data-action="toggleContours">多轮廓 / 孔洞</button>
+                    <button data-action="toggleOrientedSketch">定向草图（左手定向）</button>
+                  </div>
+                </details>
                 <button class="btn btn-warn hidden" id="btnConfirmExtrudeHeader" data-action="confirmAndExtrude">连接首尾并拉伸</button>
                 <button class="btn btn-primary btn-big" id="btnExtrudeHeader" data-action="extrudeNow">画好了 → 拉伸成立体</button>
               </div>
@@ -86,10 +87,10 @@
                 <div class="kv"><span>断连恢复</span><span id="liveRecoveries">0 次</span></div>
                 <div class="live-help">
                   <b>怎么操作</b>
-                  <p><b>1.</b> 先把手摆好，点右侧「开始识别」；捏合拇指与食指开始画，松开暂停。<br/>
-                     <b>2.</b> 画完闭合图形会自动停止识别；或点「结束识别」手动停。<br/>
-                     <b>3.</b> 点「画好了 → 拉伸成立体」，在第 2 步调长宽厚度并导出 STL。<br/>
-                     也可以全程用鼠标在画布上拖动画；多轮廓/孔洞请使用「轮廓管理器」。</p>
+                  <p><b>1.</b> 摆好手，点「开始识别」；捏合拇指与食指开始画，松开暂停。<br/>
+                     <b>2.</b> 画完闭合图形会自动停止识别；线条重叠也没关系，系统会自动合并重叠区域。<br/>
+                     <b>3.</b> 点「画好了 → 拉伸成立体」，调长宽厚度后导出 STL。<br/>
+                     也可以全程用鼠标在画布上拖动画；孔洞与多实体在「更多」菜单里。</p>
                 </div>
               </div>
               <aside class="v2-panel hidden" id="contourPanel"></aside>
@@ -116,17 +117,17 @@
           <section class="view hidden" id="view-build">
             <div class="view-header">
               <div>
-                <span class="view-kicker">步骤 2 / 2 — 三维实体</span>
-                <h1>拉伸成立体</h1>
+                <span class="view-kicker">步骤 2 / 2 — 三维模型</span>
+                <h1>三维模型预览</h1>
               </div>
-              <div class="view-hint">左键拖动旋转 · 滚轮缩放 · 右键拖动平移</div>
+              <div class="view-hint">鼠标拖动旋转视角 · 滚轮缩放 · 右键平移 · 鼠标不参与绘画（画笔只跟手指）</div>
             </div>
             <div class="preview-shell">
               <div id="preview3d"></div>
               <div class="hud-box" id="previewHud">
-                <div class="hud-title">把平面图形沿厚度方向挤出，得到实体</div>
+                <div class="hud-title">空间画布生成的三维模型</div>
                 <div id="hudDimensions">—</div>
-                <div class="hud-sub" id="hudStatus">暂无有效模型</div>
+                <div class="hud-sub" id="hudStatus">在右侧模型列表勾选要导出的模型，再点「导出所选 STL」</div>
               </div>
               <aside class="v2-panel model-panel hidden" id="modelPanel"></aside>
             </div>
@@ -135,10 +136,10 @@
           <section class="view hidden" id="view-spatial">
             <div class="view-header">
               <div>
-                <span class="view-kicker">模式 2 / 3 — 双手空间交互</span>
+                <span class="view-kicker">空间画布 — 摄像头叠加工作区</span>
                 <h1>空间绘画</h1>
               </div>
-              <div class="view-hint">左手 = 空间控制器（旋转坐标系） · 右手 = 绘画手（捏合画空间曲线）</div>
+              <div class="view-hint">左手：捏住 X / Y / Z 轴拖动旋转坐标系 · 右手：按当前工具执行（绘制 / 选择 / 擦除）</div>
             </div>
             <div class="v2-layout">
               <aside class="v2-sidebar" id="spatialTools"></aside>
@@ -148,7 +149,13 @@
                 <div class="spatial-hud" id="spatialHud">右手食指尖：—</div>
                 <div class="hand-status" id="handStatusPanel"></div>
               </div>
-              <aside class="v2-sidebar" id="spatialSettings"></aside>
+              <aside class="v2-sidebar" id="spatialRight">
+                <div id="spatialSettings"></div>
+                <div class="tool-group-label">笔画管理</div>
+                <div id="strokeManagerPanel"></div>
+                <div class="tool-group-label">对象属性</div>
+                <div id="objectPropsPanel"></div>
+              </aside>
             </div>
           </section>
         </main>

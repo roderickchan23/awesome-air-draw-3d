@@ -47,6 +47,21 @@ export const NO_HAND_STATE: PinchState = {
 };
 
 /**
+ * 捏合笔尖：拇指尖 (4) 与食指尖 (8) 的中点（归一化视频坐标）。
+ * 画笔落笔点 / 左手抓轴光标记号都统一用两指交汇处，而不是单独的食指尖。
+ */
+export function pinchTip(
+  landmarks: readonly { x: number; y: number }[] | null | undefined
+): { x: number; y: number } | null {
+  if (!landmarks || landmarks.length === 0) return null;
+  const index = landmarks[LANDMARK_INDEX_TIP];
+  if (!index) return null;
+  const thumb = landmarks[LANDMARK_THUMB_TIP];
+  if (!thumb) return { x: index.x, y: index.y };
+  return { x: (thumb.x + index.x) / 2, y: (thumb.y + index.y) / 2 };
+}
+
+/**
  * Pinch detection using palm-width normalized thumb-tip/index-tip distance,
  * dual-threshold hysteresis, temporal distance smoothing, frame confirmation
  * and a short hand-loss grace period to prevent spurious stroke breaks.

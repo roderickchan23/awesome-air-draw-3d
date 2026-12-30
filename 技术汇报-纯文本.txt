@@ -1,0 +1,255 @@
+================================================================
+AirDraw 3D 技术汇报（面向工程师 · 纯文本版）
+仓库: https://github.com/roderickchan23/awesome-air-draw-3d
+分支: main / 最新提交 61b7d2a (v2)，V2.1 改动未提交
+技术栈: Vite 7.3 + TypeScript 5.9 + Three.js 0.188 + @mediapipe/tasks-vision 1.5
+测试: node:test + tsx，78/78 通过（34 基线 + 38 V2.0 + 6 ContourRepair）
+端到端: Chrome Headless + CDP + fake camera，0 JS 异常，3 份导出 STL 独立解析全部 Watertight
+================================================================
+
+----------------------------------------------------------------
+一、系统架构
+----------------------------------------------------------------
+src/
+  camera/    摄像头、MediaPipe HandLandmarker、手势、双手身份
+  drawing/   V1 平面绘图（指针 + 指尖 pinch 双通道）
+  geometry/  2D 几何管线：滤波/简化/平滑/多轮廓/自交修复
+  spatial/   V2 空间模式：掌姿态、四元数滤波、深度估算、3D 笔画
+  modeling/  Shape 构建、拉伸、管状实体、模型文档/管理器、校验
+  export/    Binary STL 导出与解析校验
+  ui/        全部 DOM 面板（无框架，纯 TS）
+  v2/        V2Controller —— V2 模式总编排器（AppMode: sketch|spatial|model）
+数据流: video 帧 → HandTracker(双手) → 身份解析 → 各状态机 →
+        几何管线 → ContourManager/ModelManager → Three.js 场景 → STL
+
+----------------------------------------------------------------
+二、功能清单（每项 = 功能 / 原理 / 代码位置）
+----------------------------------------------------------------
+
+【F1 摄像头与手部追踪】
+- getUserMedia(640x480 或 960x540) + MediaPipe HandLandmarker，VIDEO 运行模式，
+  numHands=2（V2 下），单实例复用避免 WASM 重复初始化。
+- DelegatePreference 可选 GPU/CPU；tracker 惰性创建（见 F14 ensureTracker）。
+- HandTracker 内置 hold 机制：手短暂丢失时保持上一帧结果 holdMs 毫秒，
+  状态标记 held；超时转 lost。防抖避免 UI 闪烁与笔画中断。
+- 文件: src/camera/CameraManager.ts, HandTracker.ts
+
+【F2 捏合手势检测（V1 绘图触发）】
+- 拇指尖(4)与食指尖(8)距离，除以掌宽(5→17 投影距离)做尺度归一化，
+  输出 [0,1] pinchStrength；双阈值迟滞（进入阈值 > 退出阈值）防抖动。
+- 掌宽归一化使阈值对手远近不敏感。
+- 文件: src/camera/GestureDetector.ts
+
+【F3 双通道平面绘图（鼠标 + 手势）】
+- DrawingManager 同时绑定 pointer 事件与 pinch 状态；任一通道均写入
+  StrokeManager（undo/redo 快照栈）。
+- 防跳变: 相邻采样点位移超过 maxPointJump(0.12 归一化单位) 丢弃，
+  防止手部抖动/识别跳变产生直线穿插。
+- 文件: src/drawing/DrawingManager.ts, StrokeManager.ts
+
+【F4 One Euro 滤波（2D 点平滑）】
+- OneEuroFilter: 自适应低通，cutoff = minCutoff + beta*|dx/dt|。
+  慢速时强滤波去抖，快速移动时降低延迟。X/Y 各一个滤波器实例。
+- 文件: src/geometry/OneEuroFilter.ts (标量) / OneEuroFilter2D (成对)
+
+【F5 笔画后处理管线】
+- stripClosingPoint 去除闭合冗余点 → rdpSimplify(Ramerdson-Peukc，
+  closed 变体: 以最长弦拆开做开放 RDP 再合并) → CurveSmoother
+  (Catmull-Rom 插值) → 闭合判定: 首尾距离 / 周长 < 阈值。
+- processContour 输出 ProcessedContour{points, closed, perimeter, area}。
+- 文件: src/geometry/PointSimplifier.ts, CurveSmoother.ts, ContourProcessor.ts
+
+【F6 多轮廓 / 孔洞 / 嵌套岛（核心几何特性）】
+- ContourHierarchy.classifyContainment: 射线法 pointInPolygon
+  (inside/outside/boundary) + 线段相交检测，构建包含树。
+  depth 语义: 0=外轮廓(实体) 1=孔 2=岛 3=岛上的孔，偶奇交替。
+- ContourClassifier.normalizeWinding: 外环逆时针(面积>0)、内环顺时针，
+  保证 Three.js Shape + ExtrudeGeometry 孔洞语义正确。
+- ContourValidator 校验最小面积、自交、嵌套一致性。
+- ContourManager: 统一容器 + 历史(undo/redo) + mm 缩放(GeometryScaler,
+  基准 REFERENCE_CANVAS_WIDTH_MM=100mm)。
+- 文件: src/geometry/{ContourSet,ContourHierarchy,ContourClassifier,
+  ContourValidator,ContourManager,GeometryScaler}.ts
+
+【F7 轮廓自交/重叠修复（V2.1 新增，解决"线条重叠无法导出"）】
+- repairOverlappingContours(rings) → {polygons[{outer,holes}], changed} | null
+- 原理: polygon-clipping 库做布尔 union（偶奇语义）。
+  关键点 1: 不能把所有环当独立 operand 直接 union——嵌套孔会被合并掉。
+  先按包含关系分组为 Polygon( shell + holes[] ): 按面积降序，对每环找
+  包含它的最小面积环为父节点（pointInPolygon 采样判定），深度奇数=孔、
+  偶数=壳，壳作为 union operand，孔挂到所属壳。
+  关键点 2: 自交(蝴蝶结)曲线 union 后拆成多个共享边界顶点的多边形，
+  合并进一个 mesh 会产生非流形边 → 检测多边形间共享顶点
+  (1e-5 精度顶点指纹)，命中则对每个环做 0.9999 质心微量收缩，
+  让实体分离为干净的多实体。
+  关键点 3: 相交检测 segmentsIntersect 忽略仅共享角点的接触，
+  避免拆分产物被误判再次相交。
+- 修复回退已接入 5 处: recomputeGeometry / extrudeNow / confirmAndExtrude /
+  addContoursToModel / buildOrientedModel，修复失败保持原输入并提示。
+- 文件: src/geometry/ContourRepair.ts (新增), tests/ContourRepair.test.ts (6 项)
+
+【F8 拉伸成体（2D → 3D）】
+- buildShape: ContourSet → THREE.Shape(外环 + holes 路径)。
+- buildExtrusion / buildShapesExtrusion: ExtrudeGeometry，逐 depth 层
+  分别生成 Mesh（外轮廓/孔/岛组合各自成体），多轮廓一次生成多实体。
+- 拉伸前 PolygonValidator.validatePolygon 兜底校验（面积、自交、退化点）。
+- 文件: src/modeling/{ShapeBuilder,ExtrusionBuilder}.ts
+
+【F9 双手识别与身份管理（V2.0 核心 1）】
+- BimanualFrame{hands: DetectedHand[], timestamp}; DetectedHand 携带
+  landmarks(21 点) + handedness + score。
+- HandIdentityManager.resolve(): 
+  · 双手时: handedness 标签不同 → 直接按标签分配；标签相同(识别冲突)
+    → 用掌心(landmark 9)到上一帧两角色位置的距离和做最优二分配
+    (交换 vs 不交换取总位移更小者)，标记 continuityOverride。
+  · 单手时: 报告的 handedness 与上一帧矛盾且轨迹更贴近另一角色
+    (距离比 < 0.75) → 计入 pendingSwap，需连续 swapConfirmFrames(默认4)
+    帧才真正切换，抑制瞬时翻转（如双手交叉再分开）。
+  · 注意: MediaPipe handedness 指被摄者的手；输入用原始未镜像帧，
+    仅 CSS 镜像显示，因此 Left/Right 恒为用户真实左右手。
+- HandStateManager: 每角色独立 TrackingState(detected/held/lost) 状态机。
+- BimanualGestureManager: 左右手各一个 GestureDetector 实例，输出
+  BimanualState{left, right}。
+- 文件: src/camera/{BimanualTypes,HandIdentityManager,HandStateManager,
+  BimanualGestureManager}.ts
+
+【F10 左手控制三维坐标系（V2.0 核心 2）】
+- PalmOrientation.computePalmOrientation(landmarks, aspectRatio):
+  由 4 个关键点(0 腕、5 食指根、9 中指根、17 小指根)构建正交掌坐标系:
+  rawX = 17-5 (横轴), rawY = 9-0 (纵轴), normal = x×y；
+  Gram-Schmidt: 先把 Y 投影掉 X 分量，再由 Y×normal 反向重正交化 X，
+  保证数值稳定。坐标映射: (x*aspect, -y, -z) → 右手相机系
+  (X 右, Y 上, Z 朝观察者)。aspectRatio 使 X/Y 距离各向同性。
+  附带: projectedWidth(5→17 投影掌宽, 供深度估算)、
+  facingFactor = |normal.z| 截断到 [0,1] (掌面朝向相机的程度)。
+  设计原则: 姿态由两个独立轴 + 叉积推得，绝不使用单个 landmark 的 Z 值
+  (MediaPipe 归一化 Z 噪声大)。
+- SpatialController: 目标旋转 = palmQuaternion × inverse(initialQuaternion)。
+  初始姿态按"捕获时"记录，相对旋转映射到工作区坐标系。
+  平滑链: 死区(角度< deadzoneDeg 不动) → QuaternionFilter(Slerp 因子+
+  角速度限速 deg/s) → 冻结开关(左手 pinch 时锁死当前帧，方便右手专注画)。
+- CoordinateFrame: 维护旋转角状态 + createAxisGizmo 渲染三轴指示器。
+- 文件: src/spatial/{PalmOrientation,QuaternionFilter,SpatialController,
+  CoordinateFrame}.ts
+
+【F11 右手三维空间绘图（V2.0 核心 3，Vision Pro 式 Pinch-in-air）】
+- 深度估算 SpatialDepthEstimator（单目，无深度传感器）:
+  模型 Z ≈ Z_ref × (W_ref / W_current)^s，s 为幂律指数，
+  由两点标定拟合: referenceWidth@referenceDepthMm 与 nearWidth@nearDepthMm，
+  exponent = ln(dNear/dRef) / ln(WRef/WNear)，s = clamp(1/exponent, 0.25, 3)。
+  facingFactor 修正掌面倾斜造成的掌宽透视缩短。
+  输出经 One Euro 滤波(1.2, 0.05, 1.0) + 帧间限幅 maxJumpMmPerFrame=25mm，
+  clamp 到 [nearBoundaryMm=10, farBoundaryMm=200]。
+  明确标注: 这是标定后的相对深度，非真实度量。
+- SpatialCoordinateMapper: 归一化图像坐标 + 深度 → 工作区 mm 坐标，
+  DEFAULT_SPATIAL_WORKSPACE 定义可视立方体边界并 clamp。
+- SpatialSmoothing: OneEuroFilter3D(X/Y/Z 独立) → rdp3d(3D RDP) →
+  catmullRom3d → resampleByArcLength3d(弧长等距重采样，保证管体段均匀)。
+- SpatialDrawingManager: 状态机 idle/drawing/finished；右手 pinch 进入、
+  释放结束；笔画最小点数/最小长度校验；闭合判定(首尾距离/长度)。
+- SpatialStroke/SpatialStrokeCollection: 笔画数据 + undo 栈。
+- 空间画笔实体 SpatialTubeBuilder.buildSpatialTube:
+  沿平滑后中心线以固定半径生成管状扫掠体（Frenet 基架 + 圆环截面），
+  两端加球冠端盖，保证 Watertight（后续 STL 校验零洞）。
+- 文件: src/spatial/{SpatialDepthEstimator,SpatialCoordinateMapper,
+  SpatialSmoothing,SpatialDrawingManager,SpatialStroke}.ts,
+  src/modeling/SpatialTubeBuilder.ts
+
+【F12 Oriented Sketch Mode（斜面草图 → 3D）】
+- 用户捏合左右手分别定义草图平面的姿态与原点（左手掌坐标系即平面基），
+  右手在该平面上画 2D 轮廓，笔画点经 SpatialCoordinateMapper 投影回平面局部坐标。
+- OrientedSketchBuilder.buildOrientedSketchGeometry: 局部轮廓 → Shape →
+  ExtrudeGeometry → 按平面四元数变换到世界空间。
+- 文件: src/modeling/OrientedSketchBuilder.ts
+
+【F13 统一模型管理（V1 平面拉伸 + V2 管体/斜面草图共用）】
+- ModelDocument: 单个模型对象——kind(extrusion|spatialTube|orientedSketch)、
+  source(来源轮廓/笔画元数据)、params(厚度/半径等)、THREE.Mesh、
+  可见性、dispose 生命周期(几何体显式释放防内存泄漏)。
+- ModelManager: 集合容器 + ModelSnapshot 快照 undo/redo + id 生成 +
+  当前选中模型；模型增删/重命名/清空均走快照栈。
+- 三种来源统一入同一个列表，导出时按可见性选择导出对象。
+- 文件: src/modeling/{ModelDocument,ModelManager}.ts
+
+【F14 V2Controller（V2 编排层）与 V2.1 交互修复】
+- AppMode: sketch(平面) / spatial(空间) / model(模型管理) 三态导航。
+- V2Host 接口解耦: getVideo/getCameraManager/getTracker/getSettings/
+  ensureTracker/stopV1Capture/notify。
+- V2.1 修复"左手识别之后不动"的两个根因:
+  ① 根因 A: V2 startCapture 只开摄像头不创建 HandTracker，tick() 因
+     !tracker 静默 return → 新增 V2Host.ensureTracker(): 按 delegate/
+     置信度参数惰性创建或复用现有实例，开摄像头后立即建 tracker。
+  ② 根因 B: .camera-placeholder 占位层覆盖画布拦截 pointer 事件
+     (端到端 pointerdown 计数为 0) → CSS 加 pointer-events:none。
+- UI 精简（Vision Pro 式"少即是多"）:
+  · SpatialWorkspace 空间模式 10 → 5 按钮；
+  · SpatialSettingsPanel 改为可折叠；
+  · V2 入口收进 index.html「更多 ▾」下拉菜单；
+  · V1 Toolbar 6 → 5 按钮（合并重复的绘图入口）。
+- 鼠标备用绘图 bindSpatialMouse: 空间模式下鼠标射线投到 z=工作平面，
+  与手势通道并存（端到端测试的主通道）。
+- 文件: src/v2/V2Controller.ts, src/ui/{SpatialWorkspace,
+  SpatialSettingsPanel,Toolbar}.ts, index.html, src/styles/main.css
+
+【F15 Binary STL 导出 + 打印级校验】
+- exportBinaryStl / exportGroupBinaryStl: BufferGeometry → 三角面写出，
+  80 字节 header + uint32 数量 + 每面 50 字节(法线+3 顶点+attr)。
+  generateStlFilename 自动带时间戳文件名。
+- STLValidation.parseBinaryStl: 独立重解析字节流做拓扑校验——
+  StlTopologyReport 包含三角形数、顶点哈希、欧拉示性数 V-E+F、
+  边界边计数；Watertight 判定 = 每条边恰好被两个面共享。
+- ModelValidator.checkWatertight 在导出前先校验 BufferGeometry 本体。
+- 端到端实测: 3 份 STL(2652/1964/6812 三角形) 独立解析全部 Watertight。
+- 文件: src/export/{STLExporterManager,STLValidation}.ts,
+  src/modeling/ModelValidator.ts
+
+【F16 3D 预览与视图】
+- Preview3D: 独立 Three.js 场景(透视/正交切换、轨道控制、resize、
+  dispose)；几何视图 GeometryView 渲染 2D 轮廓与网格底图；
+  SkeletonRenderer 叠加手部骨架到视频层。
+- 文件: src/modeling/Preview3D.ts, src/ui/GeometryView.ts,
+  src/camera/SkeletonRenderer.ts
+
+----------------------------------------------------------------
+三、V2.1 端到端验证结论（Chrome Headless + CDP + fake camera）
+----------------------------------------------------------------
+1. V1 回归: 手势/鼠标绘图、闭合、拉伸全部通过。
+2. 蝴蝶结自交曲线 → 确认封口 → repairOverlappingContours 自动拆分
+   多实体 → 导出 STL 打印检查 PASS。
+3. 4 类轮廓演示(圆/叶形/多边形/嵌套孔) 全部正确分类与拉伸。
+4. 空间模式: 自动识别双手、左手掌姿态驱动坐标系旋转、右手 pinch 空间
+   画管体、Oriented Sketch 成体。
+5. 统一导出 3 份 Binary STL，独立解析 Watertight。
+6. 全程 0 未捕获 JS 异常。
+
+----------------------------------------------------------------
+四、已知限制（如实声明）
+----------------------------------------------------------------
+1. 单目深度为标定后的相对量，非绝对测量；跨用户需重新标定。
+2. 真实双手快速交叉时的身份稳定性、pinch 阈值手感尚未做真人大规模实测
+   （端到端用 fake camera 覆盖逻辑层）。
+3. 导出 STL 已通过拓扑 Watertight 校验，但尚未在切片软件(Cura/Prusa)
+   实测打印。
+4. MediaPipe Z 通道噪声大，所有姿态计算刻意不依赖单点 Z，仅用投影几何
+   推导——这是精度上限的根本约束。
+
+----------------------------------------------------------------
+五、关键文件索引
+----------------------------------------------------------------
+新增(V2.0): src/camera/{BimanualTypes,HandIdentityManager,HandStateManager,
+  BimanualGestureManager}.ts; src/spatial/{PalmOrientation,QuaternionFilter,
+  CoordinateFrame,SpatialController,SpatialCoordinateMapper,
+  SpatialDepthEstimator,SpatialSmoothing,SpatialStroke,SpatialDrawingManager}.ts;
+  src/geometry/{ContourSet,ContourHierarchy,ContourClassifier,ContourValidator,
+  ContourManager}.ts; src/modeling/{SpatialTubeBuilder,OrientedSketchBuilder,
+  ModelDocument,ModelManager}.ts; src/export/STLValidation.ts;
+  src/ui/{HandStatusPanel,ContourManagerPanel,SpatialSettingsPanel,
+  SpatialWorkspace,ModelManagerPanel}.ts; src/v2/V2Controller.ts;
+  tests/{MultiContour,BimanualRecognition,SpatialController,SpatialDrawing,
+  ModelAndOrientedSketch}.test.ts
+新增(V2.1): src/geometry/ContourRepair.ts; tests/ContourRepair.test.ts
+修改(V2.1): src/main.ts; src/v2/V2Controller.ts; src/ui/{SpatialWorkspace,
+  SpatialSettingsPanel,Toolbar}.ts; src/geometry/ContourHierarchy.ts;
+  index.html; src/styles/main.css; tsconfig.json; package.json
+依赖新增: polygon-clipping
+================================================================

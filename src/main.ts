@@ -7,6 +7,8 @@ import { CanvasRenderer } from './drawing/CanvasRenderer';
 import { DrawingManager } from './drawing/DrawingManager';
 import { downloadStl, exportBinaryStl, generateStlFilename } from './export/STLExporterManager';
 import { processContour, type ProcessedContour } from './geometry/ContourProcessor';
+import { repairOverlappingContours } from './geometry/ContourRepair';
+import { validatePolygon } from './geometry/PolygonValidator';
 import { scaleContourToMm, type ScaledContour } from './geometry/GeometryScaler';
 import { buildExtrusion, type ExtrusionResult } from './modeling/ExtrusionBuilder';
 import { validateBufferGeometry, type GeometryValidation } from './modeling/ModelValidator';
@@ -60,6 +62,7 @@ class AirDrawApp {
   private modelValidation: GeometryValidation | null = null;
   private modelError: string | null = null;
   private confirmLongGap = false;
+  private repairNotified = false;
   private confirmGapVisible = false;
   private captureActive = false;
   private lastProcessed: ProcessedContour | null = null;
@@ -121,6 +124,7 @@ class AirDrawApp {
       getVideo: () => this.video,
       getCameraManager: () => this.cameraManager,
       getTracker: () => this.tracker,
+      ensureTracker: () => this.ensureTracker(),
       getSettings: () => this.settings,
       getPreview3D: () => this.preview3D,
       ensurePreview3D: () => {
@@ -148,6 +152,7 @@ class AirDrawApp {
       this.geometryView.resize();
       this.drawingManager.render();
       this.recomputeGeometry();
+      this.v2.refreshPreview();
     });
     window.addEventListener('beforeunload', () => this.dispose());
 
@@ -178,6 +183,8 @@ class AirDrawApp {
   }
 
   private onStageChange(stage: WorkspaceStage): void {
+    // V2（空间画布 / 三维模型）接管视图时，V1 舞台切换不得改动视图显隐或重算旧几何
+    if (this.v2 && this.v2.currentMode !== 'sketch') return;
     const viewTitle = byId('cameraViewTitle');
     const kicker = byId('cameraViewKicker');
     if (stage === 'capture' || stage === 'draw') {
@@ -209,6 +216,8 @@ class AirDrawApp {
   }
 
   private onToolbarAction(tool: ToolId): void {
+    // V1 工具栏在空间画布 / 三维模型下不可见；即便被程序化触发也不得切回 V1 视图
+    if (this.v2 && this.v2.currentMode !== 'sketch') return;
     // Only mode buttons (draw / extrude) retain an active state; commands do not.
     if (this.toolbar.isMode(tool)) this.toolbar.setActive(tool);
     switch (tool) {
@@ -218,9 +227,6 @@ class AirDrawApp {
         break;
       case 'extrude':
         this.extrudeNow();
-        break;
-      case 'close':
-        this.onPanelAction('closeContour');
         break;
       case 'undo':
         this.onPanelAction('undo');
@@ -538,6 +544,21 @@ class AirDrawApp {
       return;
     }
     if (this.modelError || !this.modelValidation?.valid || !this.extrusion) {
+      // Overlapping strokes that split into several regions cannot be a single
+      // extrusion — route them through the multi-contour pipeline instead.
+      const selfIntersection = this.lastProcessed?.validation.errors.some((e) => e.code === 'SELF_INTERSECTION') ?? false;
+      if (selfIntersection && this.lastProcessed) {
+        const repair = repairOverlappingContours([this.lastProcessed.points]);
+        if (repair && this.v2.repairFromPolygons(repair.polygons)) {
+          this.notifications.show(
+            '重叠线条已自动拆分',
+            'success',
+            '自交轮廓被拆分为多个有效区域，已作为多实体模型生成；可到「三维模型」中导出 STL。',
+            6000
+          );
+          return;
+        }
+      }
       this.notifications.show(
         '暂时不能拉伸',
         'error',
@@ -562,6 +583,20 @@ class AirDrawApp {
     this.confirmLongGap = true;
     this.recomputeGeometry();
     if (this.modelError || !this.modelValidation?.valid || !this.extrusion) {
+      // Bridged gaps commonly self-intersect — route through union repair.
+      const selfIntersection = this.lastProcessed?.validation.errors.some((e) => e.code === 'SELF_INTERSECTION') ?? false;
+      if (selfIntersection && this.lastProcessed) {
+        const repair = repairOverlappingContours([this.lastProcessed.points]);
+        if (repair && this.v2.repairFromPolygons(repair.polygons)) {
+          this.notifications.show(
+            '重叠线条已自动拆分',
+            'success',
+            '封口后的自交轮廓被拆分为多个有效区域，已作为多实体模型生成；可到「三维模型」中导出 STL。',
+            6000
+          );
+          return;
+        }
+      }
       this.notifications.show(
         '连接首尾后仍无法拉伸',
         'error',
@@ -580,16 +615,33 @@ class AirDrawApp {
     );
   }
 
+  /** Creates/reuses the hand tracker for V2 spatial capture (shared with V1 flow). */
+  private async ensureTracker(): Promise<HandTracker | null> {
+    if (
+      !this.tracker ||
+      this.tracker.info.delegate !== this.settings.delegate ||
+      Math.abs(this.tracker.info.minConfidence - this.settings.minTrackingConfidence) > 1e-6
+    ) {
+      this.tracker?.close();
+      this.tracker = null;
+      try {
+        this.tracker = await HandTracker.create(this.settings.delegate, this.settings.minTrackingConfidence);
+        this.detectErrorStreak = 0;
+      } catch (err) {
+        this.notifications.show('手部识别模型加载失败', 'error', (err as Error).message, 0);
+        return null;
+      }
+    }
+    return this.tracker;
+  }
+
   private async startCamera(): Promise<void> {
     try {
       await this.cameraManager.start(this.settings.cameraResolution);
-      if (
-        !this.tracker ||
-        this.tracker.info.delegate !== this.settings.delegate ||
-        Math.abs(this.tracker.info.minConfidence - this.settings.minTrackingConfidence) > 1e-6
-      ) {
-        this.tracker?.close();
-        this.tracker = await HandTracker.create(this.settings.delegate, this.settings.minTrackingConfidence);
+      const tracker = await this.ensureTracker();
+      if (!tracker) {
+        this.stopCamera();
+        return;
       }
       this.cameraPane.classList.add('running');
       byId('cameraStage').classList.add('camera-running');
@@ -599,8 +651,9 @@ class AirDrawApp {
       this.detectErrorStreak = 0;
       this.skeletonRenderer.resize();
       this.drawingRenderer.resize();
+      const trackerInfo = tracker.info;
       this.notifications.show(
-        `摄像头已启动 · ${this.tracker.info.delegate} 后端`,
+        `摄像头已启动 · ${trackerInfo.delegate} 后端`,
         'success',
         '将拇指与食指捏合即可开始空中绘图。模型与 WASM 均从本地加载。',
         5000
@@ -676,6 +729,9 @@ class AirDrawApp {
   }
 
   private recomputeGeometry(): void {
+    // V2 统一画布（空间画布 / 三维模型）下，3D 预览与导出由 V2Controller 管理。
+    // 若继续执行 V1 逻辑（V1 平面笔画为空）会把模型预览清空、把导出按钮禁掉。
+    if (this.v2 && this.v2.currentMode !== 'sketch') return;
     const stroke = this.drawingManager.strokes.selectedStroke;
     if (!stroke || stroke.length < 3) {
       this.scaled = null;
@@ -700,7 +756,7 @@ class AirDrawApp {
     }
 
     const alreadyClosed = distance(stroke[0], stroke[stroke.length - 1]) < 1e-6;
-    const processed = processContour(stroke, {
+    let processed = processContour(stroke, {
       minPointDistance: this.settings.minPointDistance,
       maxPointJump: this.settings.maxPointJump,
       rdpEpsilon: this.settings.rdpEpsilon,
@@ -710,6 +766,33 @@ class AirDrawApp {
       autoCloseThreshold: this.settings.autoCloseThreshold,
       confirmLongGap: this.confirmLongGap
     });
+
+    // Auto-repair overlapping / self-intersecting strokes: merge them via
+    // boolean union so the user can still extrude and export.
+    const hasSelfIntersection = processed.closed &&
+      !processed.validation.valid &&
+      processed.validation.errors.some((e) => e.code === 'SELF_INTERSECTION');
+    if (hasSelfIntersection) {
+      const repair = repairOverlappingContours([processed.points]);
+      const candidate = repair && repair.polygons.length === 1 && repair.polygons[0].holes.length === 0
+        ? repair.polygons[0].outer
+        : null;
+      const revalidated = candidate ? validatePolygon(candidate) : null;
+      if (revalidated?.valid && candidate) {
+        processed = { ...processed, points: candidate, validation: revalidated };
+        if (!this.repairNotified) {
+          this.repairNotified = true;
+          this.notifications.show(
+            '已自动修复重叠线条',
+            'success',
+            '检测到笔画自相交，已合并重叠区域并保留有效轮廓，可正常拉伸导出。',
+            5000
+          );
+        }
+      }
+    } else {
+      this.repairNotified = false;
+    }
     const gapLine = processed.requiresConfirmation || (!processed.closed && processed.points.length > 1)
       ? { from: processed.points[0], to: processed.points[processed.points.length - 1] }
       : null;
@@ -921,10 +1004,6 @@ class AirDrawApp {
       ? (drawing.trackingLost ? '保持中' : (drawing.handDetected ? (drawing.pinchDetected ? '捏合中' : '张开') : '—'))
       : '—';
 
-    const chipCapture = byId('chipCapture');
-    chipCapture.textContent = this.captureActive ? '识别：进行中' : '识别：未开始';
-    chipCapture.classList.toggle('on', this.captureActive);
-
     const badge = byId('captureBadge');
     badge.textContent = this.captureActive
       ? (drawing.pinchDetected ? '识别中 · 正在绘制（松开结束笔画）' : '识别中 · 捏合拇指与食指开始画')
@@ -936,10 +1015,6 @@ class AirDrawApp {
     const chipCam = byId('chipCamera');
     chipCam.textContent = cameraOn ? '摄像头：开启' : '摄像头：关闭';
     chipCam.classList.toggle('on', cameraOn);
-    const chipHand = byId('chipHand');
-    chipHand.textContent = `手部：${handText}`;
-    chipHand.classList.toggle('on', drawing.handDetected || drawing.trackingLost);
-    chipHand.classList.toggle('warn', cameraOn && !drawing.handDetected && !drawing.trackingLost);
 
     byId('liveCamera').textContent = cameraOn
       ? `${this.settings.cameraResolution} · ${this.cameraManager.fpsValue.toFixed(0)} 帧/秒`

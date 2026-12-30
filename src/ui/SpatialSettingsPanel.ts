@@ -39,26 +39,11 @@ export interface SpatialSettingsCallbacks {
   onAction: (action: SpatialSettingsAction) => void;
 }
 
+/** Frequently-used controls stay visible; everything else collapses into 高级设置. */
 const TEMPLATE = `
 <h2>空间设置</h2>
-<h3>3D 工作空间 (mm)</h3>
-<label class="field"><span>宽度 Width</span><input type="number" step="10" min="50" max="1000" data-s="workspaceWidthMm" /></label>
-<label class="field"><span>高度 Height</span><input type="number" step="10" min="50" max="1000" data-s="workspaceHeightMm" /></label>
-<label class="field"><span>深度 Depth</span><input type="number" step="10" min="50" max="1000" data-s="workspaceDepthMm" /></label>
-<label class="field"><span>深度灵敏度</span><input type="number" step="0.1" min="0.25" max="3" data-s="depthSensitivity" /></label>
-<label class="field"><span>近边界 (mm)</span><input type="number" step="5" min="0" max="100" data-s="nearBoundaryMm" /></label>
-<label class="field"><span>远边界 (mm)</span><input type="number" step="10" min="50" max="600" data-s="farBoundaryMm" /></label>
-<div class="prop-divider"></div>
-<h3>空间曲线实体</h3>
-<label class="field"><span>管状直径 (mm)</span><input type="number" step="0.2" min="0.5" max="20" data-s="tubeDiameterMm" /></label>
-<label class="field"><span>圆周分段</span><input type="number" step="1" min="4" max="24" data-s="radialSegments" /></label>
-<label class="field"><span>平滑强度 <b id="spSmoothLabel">35%</b></span><input type="range" min="0" max="100" step="1" data-s="smoothingLevel" /></label>
-<label class="check"><input type="checkbox" data-s="showOriginalStroke" /> <span>显示原始空间轨迹</span></label>
-<label class="check"><input type="checkbox" data-s="showSmoothedStroke" /> <span>显示平滑后轨迹</span></label>
-<p class="plain-hint">输出为「空间曲线实体 Spatial Curve Model」，具有真实管状直径与封闭端盖；不同于二维拉伸实体。</p>
-<div class="prop-divider"></div>
-<h3>单目深度校准（估算，非真实测距）</h3>
-<p class="plain-hint">STEP 1：手掌放在参考距离；STEP 2：点「记录参考」；STEP 3：手靠近摄像头；STEP 4：点「记录近距」。</p>
+<h3>深度标定（估算，非真实测距）</h3>
+<p class="plain-hint">手掌放在参考距离 → 点「记录参考」→ 手向摄像头靠近 → 点「记录近距」。</p>
 <div class="prop-row prop-btn-row">
   <button class="btn" data-sa="calibrateReference" id="btnCalRef">记录参考</button>
   <button class="btn" data-sa="calibrateNear" id="btnCalNear">记录近距</button>
@@ -68,12 +53,29 @@ const TEMPLATE = `
   <button class="btn" data-sa="recenter">坐标系归中</button>
 </div>
 <div class="report-box" id="calibrationReport">未标定</div>
+<label class="field"><span>管状直径 (mm)</span><input type="number" step="0.2" min="0.5" max="20" data-s="tubeDiameterMm" /></label>
+<label class="field"><span>平滑强度 <b id="spSmoothLabel">35%</b></span><input type="range" min="0" max="100" step="1" data-s="smoothingLevel" /></label>
+<details class="adv-details">
+  <summary>高级设置</summary>
+  <h3>3D 工作空间 (mm)</h3>
+  <label class="field"><span>宽度 Width</span><input type="number" step="10" min="50" max="1000" data-s="workspaceWidthMm" /></label>
+  <label class="field"><span>高度 Height</span><input type="number" step="10" min="50" max="1000" data-s="workspaceHeightMm" /></label>
+  <label class="field"><span>深度 Depth</span><input type="number" step="10" min="50" max="1000" data-s="workspaceDepthMm" /></label>
+  <label class="field"><span>深度灵敏度</span><input type="number" step="0.1" min="0.25" max="3" data-s="depthSensitivity" /></label>
+  <label class="field"><span>近边界 (mm)</span><input type="number" step="5" min="0" max="100" data-s="nearBoundaryMm" /></label>
+  <label class="field"><span>远边界 (mm)</span><input type="number" step="10" min="50" max="600" data-s="farBoundaryMm" /></label>
+  <h3>空间曲线实体</h3>
+  <label class="field"><span>圆周分段</span><input type="number" step="1" min="4" max="24" data-s="radialSegments" /></label>
+  <label class="check"><input type="checkbox" data-s="showOriginalStroke" /> <span>显示原始空间轨迹</span></label>
+  <label class="check"><input type="checkbox" data-s="showSmoothedStroke" /> <span>显示平滑后轨迹</span></label>
+  <p class="plain-hint">输出为「空间曲线实体 Spatial Curve Model」，具有真实管状直径与封闭端盖；不同于二维拉伸实体。</p>
+</details>
 `;
 
 export class SpatialSettingsPanel {
   private report: HTMLElement;
 
-  constructor(root: HTMLElement, private readonly callbacks: SpatialSettingsCallbacks) {
+  constructor(private readonly root: HTMLElement, private readonly callbacks: SpatialSettingsCallbacks) {
     root.innerHTML = TEMPLATE;
     this.report = root.querySelector<HTMLElement>('#calibrationReport')!;
     root.querySelectorAll<HTMLInputElement>('[data-s]').forEach((el) => {
@@ -93,13 +95,13 @@ export class SpatialSettingsPanel {
   }
 
   sync(settings: SpatialSettings): void {
-    this.rootInputs().forEach((el) => {
+    this.root.querySelectorAll<HTMLInputElement>('[data-s]').forEach((el) => {
       const key = el.dataset.s as keyof SpatialSettings;
       const value = settings[key];
       if (el.type === 'checkbox') el.checked = Boolean(value);
       else el.value = String(value);
     });
-    const label = this.report.parentElement?.querySelector('#spSmoothLabel');
+    const label = this.root.querySelector('#spSmoothLabel');
     if (label) label.textContent = `${settings.smoothingLevel}%`;
   }
 
@@ -113,9 +115,5 @@ export class SpatialSettingsPanel {
     ];
     this.report.className = `report-box ${state.calibrated ? 'report-ok' : ''}`;
     this.report.textContent = lines.join('\n');
-  }
-
-  private rootInputs(): NodeListOf<HTMLInputElement> {
-    return this.report.parentElement!.querySelectorAll<HTMLInputElement>('[data-s]');
   }
 }

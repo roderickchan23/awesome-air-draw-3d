@@ -188,6 +188,7 @@ body {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 8px; color: #94a3b8; background: radial-gradient(circle at center, #1b2634, #0d141c);
   text-align: center; padding: 20px;
+  pointer-events: none; /* 摄像头未开启时不得拦截下方绘图画布的鼠标绘制 */
 }
 .camera-placeholder .placeholder-icon { font-size: 32px; color: #38bdf8; opacity: 0.7; }
 .camera-placeholder small { max-width: 280px; line-height: 1.5; }
@@ -422,3 +423,110 @@ body {
   border-bottom: 1px solid var(--accent-2); color: var(--text); font-size: 12px;
 }
 
+
+/* V2.1 简化交互样式 */
+.menu-more { position: relative; display: inline-block; }
+.menu-more summary {
+  list-style: none; cursor: pointer; padding: 7px 14px; font-size: 13px;
+  background: #263445; border: 1px solid var(--border); border-radius: 4px; color: var(--text);
+  user-select: none;
+}
+.menu-more summary::-webkit-details-marker { display: none; }
+.menu-more[open] summary { border-color: var(--accent); }
+.menu-items {
+  position: absolute; top: calc(100% + 4px); right: 0; z-index: 60;
+  display: flex; flex-direction: column; min-width: 190px;
+  background: #263445; border: 1px solid var(--border); border-radius: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4); padding: 4px;
+}
+.menu-items button {
+  text-align: left; padding: 8px 12px; font-size: 13px; background: transparent;
+  border: none; color: var(--text); cursor: pointer; border-radius: 3px;
+}
+.menu-items button:hover { background: rgba(79, 209, 197, 0.15); }
+.adv-details { margin-top: 10px; }
+.adv-details summary {
+  cursor: pointer; font-size: 12px; color: var(--accent-2); padding: 6px 0;
+  user-select: none;
+}
+.adv-details[open] summary { margin-bottom: 6px; }
+
+/* ===================== V2.2 Camera Overlay Workspace ===================== */
+.overlay-workspace {
+  position: relative;
+  overflow: hidden;
+  background: #0a0f16;
+  min-height: 420px;
+}
+.overlay-video {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  object-fit: cover;
+  z-index: 0;
+  background: #0a0f16;
+}
+.overlay-video.mirrored { transform: scaleX(-1); }
+.overlay-three-host {
+  position: absolute; inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+.overlay-three-host canvas { display: block; }
+.overlay-hand-canvas {
+  position: absolute; inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+.overlay-workspace > * { pointer-events: none; }
+.overlay-workspace.overlay-input { pointer-events: auto; }
+
+/* 统一空间画布工具栏 */
+.tool-group-label {
+  font-size: 11px; color: var(--text-dim, #7c8ba1);
+  margin: 10px 0 4px; text-transform: uppercase; letter-spacing: 0.08em;
+}
+.tool-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.tool-btn.active {
+  border-color: var(--accent, #4a9df6);
+  background: rgba(74, 157, 246, 0.16);
+  color: var(--accent, #4a9df6);
+}
+.tool-plane-state {
+  margin-top: 6px; font-size: 12px; padding: 4px 8px; border-radius: 6px;
+  text-align: center; background: rgba(143, 168, 192, 0.14); color: #8fa8c0;
+}
+.tool-plane-state.locked { background: rgba(74, 157, 246, 0.2); color: #6db3ff; }
+.tool-plane-state.adjusting { background: rgba(246, 165, 74, 0.16); color: #f6a54a; }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* 笔画列表 */
+.stroke-list { display: flex; flex-direction: column; gap: 2px; max-height: 240px; overflow-y: auto; }
+.stroke-row {
+  display: flex; align-items: center; gap: 4px;
+  padding: 4px 6px; border-radius: 6px; cursor: pointer;
+  font-size: 12px; border: 1px solid transparent;
+}
+.stroke-row:hover { background: rgba(143, 168, 192, 0.12); }
+.stroke-row.hover { background: rgba(74, 157, 246, 0.12); }
+.stroke-row.selected {
+  background: rgba(246, 165, 74, 0.16);
+  border-color: rgba(246, 165, 74, 0.5);
+}
+.stroke-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stroke-eye, .stroke-lock, .stroke-del {
+  background: none; border: none; cursor: pointer; font-size: 12px; padding: 0 2px;
+  color: inherit; opacity: 0.75;
+}
+.stroke-eye:hover, .stroke-lock:hover, .stroke-del:hover { opacity: 1; }
+.rename-input {
+  flex: 1; font-size: 12px; background: rgba(10, 15, 22, 0.8);
+  border: 1px solid var(--accent, #4a9df6); border-radius: 4px; color: inherit; padding: 2px 4px;
+}
+.panel-empty { font-size: 12px; color: var(--text-dim, #7c8ba1); padding: 8px 4px; }
+
+/* 对象属性 */
+.obj-props .kv { display: flex; justify-content: space-between; font-size: 12px; padding: 2px 0; }
+.prop-field { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin: 6px 0; gap: 8px; }
+.prop-field input { width: 84px; }
+.vec3-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; }
+.vec3-row input { width: 100%; font-size: 11px; }
