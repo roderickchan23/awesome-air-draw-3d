@@ -156,30 +156,6 @@ try {
     return { found: true, visible: o.visible, type: o.type, linewidth: o.material.linewidth, resolution: [o.material.resolution.x, o.material.resolution.y], color: o.material.color.getHexString(), instances: o.geometry.instanceCount };
   })()`);
   report.steps.push('预览线对象: ' + JSON.stringify(previewInfo));
-  const dbgPrev = await evaluate(`(() => {
-    const d = window.__airDrawDebug; const o = d.overlay.scene.getObjectByName('spatialStrokePreview');
-    const pts = d.controller.spatialDrawing.strokes.current?.points ?? [];
-    const scr = pts.map((p) => { const s = d.overlay.worldToScreen(p); return s ? [Math.round(s.x), Math.round(s.y)] : null; });
-    const g = o.geometry;
-    const start = g.attributes.instanceStart;
-    const buf = Array.from(start.data.array.slice(0, 12));
-    return {
-      n: pts.length,
-      world: pts.slice(0, 3).map((p) => [p.x.toFixed(1), p.y.toFixed(1), p.z.toFixed(1)]),
-      worldLast: pts.length ? [pts[pts.length-1].x.toFixed(1), pts[pts.length-1].y.toFixed(1)] : null,
-      scr: scr.slice(0, 4), scrLast: scr[scr.length - 1],
-      buf, instanceCount: g.instanceCount, visible: o.visible, parent: !!o.parent,
-      mat: { linewidth: o.material.linewidth, opacity: o.material.opacity, depthTest: o.material.depthTest, res: [o.material.resolution.x, o.material.resolution.y], worldUnits: o.material.worldUnits, transparent: o.material.transparent }
-    };
-  })()`);
-  report.steps.push('预览线调试: ' + JSON.stringify(dbgPrev));
-  // 放大预览线排查：改洋红 + 20px
-  await evaluate(`(() => {
-    const d = window.__airDrawDebug; const o = d.overlay.scene.getObjectByName('spatialStrokePreview');
-    o.material.color.setHex(0xff00ff); o.material.linewidth = 20; o.material.needsUpdate = true;
-    const info = d.overlay.renderer.info;
-    return JSON.stringify({ calls: info.render.calls, triangles: info.render.triangles, lines: info.render.lines, programs: info.programs?.length });
-  })()`).then((v) => report.steps.push('renderer.info: ' + v));
   await shot('02-preview-line-mid-drag.png');
   {
     const clip = { x: vp.x + vp.w * 0.22, y: vp.y + vp.h * 0.52, width: vp.w * 0.56, height: vp.h * 0.38, scale: 2 };

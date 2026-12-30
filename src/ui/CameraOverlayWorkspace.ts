@@ -311,14 +311,15 @@ export class CameraOverlayWorkspace {
     ) {
       return;
     }
-    const flat = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) {
-      const p = points[i];
-      flat[i * 3] = p.x;
-      flat[i * 3 + 1] = p.y;
-      flat[i * 3 + 2] = p.z;
-    }
-    this.previewLine.geometry.setPositions(flat);
+    // 注意：不能复用同一个 LineGeometry 反复 setPositions —— three r188 的
+    // LineSegmentsGeometry 在已渲染过的 geometry 上更新 positions 不会重新上传实例缓冲
+    // （画出来只有第一段）。改为每次换一个新的 LineGeometry（新 geometry id → 重建 VAO/缓冲），
+    // 旧的立即 dispose；点数通常只有几十到几百，开销可忽略。
+    const geo = new LineGeometry();
+    geo.setFromPoints(points as THREE.Vector3[]);
+    const old = this.previewLine.geometry;
+    this.previewLine.geometry = geo;
+    old.dispose();
     this.previewLine.visible = true;
     this.previewCount = n;
     this.previewFirst.copy(first);

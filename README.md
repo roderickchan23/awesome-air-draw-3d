@@ -1,6 +1,6 @@
-# AirDraw 3D V2.0 — 双手空间绘画与多轮廓建模
+# AirDraw 3D — 双手空间绘画与三维实体建模（V2.3.3）
 
-基于手势识别的浏览器端空间绘画与三维实体生成工具。V2.0 在 V1 的二维空中绘图与拉伸能力之上，升级为**双手协同**：左手控制三维坐标系方位，右手在空间中绘制具有近似深度的三维轨迹；同时支持**多轮廓、内部镂空、多独立实体、嵌套岛**与**定向草图平面**。所有识别、几何建模与导出均在本地浏览器完成，无后端、无登录、无付费 API，摄像头画面不上传。
+基于手势识别的浏览器端空间绘画与三维实体生成工具。左手抓取坐标轴在三维空间中旋转坐标系，右手捏合在空间中绘制具有近似深度的三维轨迹；2D 平面模式可锁定当前坐标系 XY 平面绘制闭合轮廓并自动拉伸成实体。所有识别、几何建模与导出均在本地浏览器完成，无后端、无登录、无付费 API，摄像头画面不上传。
 
 ---
 
@@ -21,58 +21,47 @@ npm run build   # tsc --noEmit + vite build
 npm test        # node:test + tsx 单元测试
 ```
 
-本地资源已包含，无 CDN 依赖：`public/models/hand_landmarker.task`（7.5 MB）、`public/wasm/vision_wasm_internal.*`、`public/wasm/vision_wasm_module_internal.*`。摄像头为可选：无摄像头时可用鼠标绘图与演示图形完成全部建模与 STL 导出。
+本地资源已包含，无 CDN 依赖：`public/models/hand_landmarker.task`（7.5 MB）、`public/wasm/vision_wasm_internal.*`、`public/wasm/vision_wasm_module_internal.*`。摄像头为可选：无摄像头（或结束双手识别）时可用鼠标绘图与演示图形完成全部建模与 STL 导出。
 
 ---
 
-## 2. 界面与操作（三个工作模式）
+## 2. 界面与操作（两步流程）
 
-> **V2.1 交互简化（Vision Pro 风格）**
-> - **空间模式自动开始双手识别**：切入「空间绘画」即自动开启摄像头与识别，无需再手动点开始。
-> - **左手引导徽章**：实时提示「捏合左手旋转坐标系 / 旋转中…松开锁定 / 未检测到左手」，消除"识别了却没反应"的困惑。
-> - **按钮精简**：空间模式左侧 10 → 5 个按钮（识别开关 / 撤销 / 重做 / 删除选中 / 清空全部）；右侧高级参数全部折叠进「高级设置」，只保留深度标定、管径与平滑强度。
-> - **重叠线条自动修复**：自交或互相重叠的笔画通过布尔并集（偶奇规则）自动合并 / 拆分，不再阻止导出；修复后的多实体同样通过 Watertight 验证。
-> - **草图头部收敛**：「多轮廓 / 孔洞」「定向草图」收进「更多 ▾」菜单；顶部状态条精简为 左手 / 右手 / 摄像头 / 导出。
-> - 修复：摄像头关闭时占位层拦截鼠标绘制（`pointer-events: none`）；空间模式自动创建识别模型（此前切到空间模式不会加载 HandTracker，导致左手无反应）。
+顶部导航只有两个步骤：**空间画布（Spatial） | 三维模型（Model）**。进入「空间画布」即自动开启摄像头与双手识别（无需手动点开始）。
 
-顶部导航：**平面草图（Sketch） | 空间绘画（Spatial） | 三维模型（Model）**，并显示「左手 / 右手」实时状态与「导出 STL」。
+### 2.1 空间画布 — 叠加层与交互
 
-### 2.1 平面草图（Sketch）
+- **摄像头画面 + 透明 WebGL 画布 + 2D 手部叠加层** 三层叠加，统一由 `CameraOverlayMapper` 映射，视频 `object-fit: cover` 裁剪不会造成指针错位。
+- **手部识别线条（2D 叠加层）**：识别到的手会逐帧绘制完整 21 点骨架，方便落笔前用整只手定位笔尖位置。
+  - 骨架 = 深色粗描边打底 + 彩色线条（**左手青色 / 右手橙色**），关节点带深色外圈，手腕旁标注 `左手 L` / `右手 R`；在明亮摄像头画面上也能看清。
+  - 笔尖光标（固定在双指交汇处，即拇指尖 4 与食指尖 8 的中点）：深色描边圆环 + 彩色环 + 十字准星 + 中心白点；右手绘制时取平滑后的落点，与笔迹前端严格重合；捏合时圆环放大、变绿。
+  - 该叠加层在空间画布中随识别结果实时绘制；仅在未识别到手或结束双手识别时清空。
+- **绘制中的预览线**：3D 曲线与 2D 平面轮廓的实时预览均使用屏幕空间粗线（`Line2`，**5 px**，亮绿色 `#2fd37a`），不再使用 WebGL 恒为 1 px 的 `THREE.Line`，笔迹走向清晰可见。
 
-保留 V1 的两步主线：**① 画平面图形 → ② 拉伸成立体**，并新增多轮廓能力。
+### 2.2 左手：抓轴旋转坐标系（立体虚拟球模型）
 
-- **单轮廓快速拉伸**：点「▶ 开始识别」后用拇指与食指捏合绘制，或直接用鼠标拖动；画完点「画好了 → 拉伸成立体」，在右侧调整 X / Y / Z，再导出 STL。
-- **多轮廓 / 孔洞**：点顶部「多轮廓 / 孔洞」打开轮廓管理器。
-  1. 画多个闭合图形后点「从画布导入轮廓」，或加载演示（圆环 / 三孔板 / 双独立实体 / 嵌套岛）。
-  2. 程序按 **Point-in-Polygon 偶奇规则**建立包含树，自动标注 `外轮廓 Outer`、`内部孔洞 Hole`、`独立实体 Island`；也可手动修改角色或点「自动识别层级」。
-  3. 点「生成多孔洞实体」进入三维模型。孔洞为真实贯穿空腔，不是表面贴图。
-  4. 轮廓管理器支持选择、隐藏、删除、角色覆盖与错误提示；不同角色以颜色和文字标签双重区分。
-- **定向草图（Oriented Sketch Mode）**：点「定向草图（左手定向）」开启双手识别。
-  - 左手捏合旋转虚拟草图平面，松开锁定；右手在该平面上绘制外轮廓与内部孔洞。
-  - 同一轮廓组的所有点都通过同一平面矩阵投影，严格共面；点「完成当前轮廓」「生成定向实体」后，沿草图平面法线拉伸。
+1. 左手拇指与食指同时碰到 X / Y / Z 轴（距轴 ≤ 24 px 且两指都在轴附近），对应轴高亮；正对镜头的 Z 轴原点处为点手柄，靠近时优先命中。
+2. 捏合即抓取：以坐标原点屏幕投影为球心、`R = max(捏合点到原点屏幕距离, 45 px)` 建虚拟球，捏合点映射到球面 `normalize(2R·dx, −2R·dy, R² − r²)`。
+3. 拖动时手指在屏幕任意方向移动 → 球面方向随之改变 → 三轴像被握住一样**立体转动**（Y / Z 轴可扳向/扳离镜头，不再只在屏幕平面内绕圈）；单帧限速 35°、死区 0.15°、抓取帧不跳变；原点锁定、三轴保持正交。
+4. 松开即提交为一条可撤销的旋转命令，已画笔画、模型与 2D 草图平面一起跟随；「坐标系归中」可复位。
 
-### 2.2 空间绘画（Spatial）
+### 2.3 右手：绘制
 
-左手法则：**LEFT HAND = SPATIAL CONTROLLER**，右手法则：**RIGHT HAND = DRAWING HAND**。
+- **3D 立体模式**：捏合开始记录笔尖轨迹，松开结束一条笔画。笔尖取拇指+食指中点屏幕位置，先做**各向同性 One-Euro** 平滑（屏幕坐标）与深度平滑，再经「相机射线 ∩ z=深度平面」反投影成世界点——屏幕上的笔迹严格贴住指尖，深度抖动不会把线条拉歪。
+- **2D 平面模式**：锁定当前坐标系 XY 平面（随坐标轴旋转实时跟随），右手在该平面上绘制闭合轮廓，松开后自动拉伸成实体（「平面锁定实体」）。
+- **深度校准（单目近似估算，非真实测距）**：手掌放参考距离 →「记录参考」；手靠近摄像头使手掌投影变大 →「记录近距」；建立 `Z ≈ Z_ref × (W_ref / W_current)^s` 相对深度映射，并经滤波、最大帧间跳变限制与边界钳制。可调整工作空间宽 / 高 / 深、近远边界、深度灵敏度、管状直径（默认 2.0 mm）与平滑强度。
+- **笔画几何**：
+  - 硬拐角保护：1 mm 弧长密集折线上的**双带直线拟合拐角检测**（近带 [2, 9] mm、远带 [9, 15] mm 饱和比 ≥ 0.62、±2 mm 间隙集中度 ≥ 0.48、两线交点作顶点、NMS 6 mm）→ 以拐角切段分别做**保角自适应平滑**（拐角两侧各切 3 mm，顶点精确保留）→ 3 mm 重采样；无拐角笔段才整段自适应平滑 + RDP 简化。60° / 90° / 140° 拐角平滑后仍保持 ~55~68° / 85~96° / 134~145°，顶点偏离 < 1.2 mm。
+  - 圆弧不被拉弯：屏幕滤波改用**各向同性 One-Euro**（x/y 共用 cutoff 与 alpha，旋转不变）；代价是与运动垂直方向的残留抖动约 1.8 px（原始 ±2.4 px）。
+  - 管体 `SpatialTubeBuilder` 使用 `CatmullRomCurve3` + Frenet Frames；拐角顶点两侧 0.7 mm 加密中心线点，使中心线在拐角处急转向而不是被 3 mm 步长抹圆；开放曲线加端盖、闭合曲线首尾环连接，生成后立即做 Watertight 校验，失败禁止进入模型与导出。
+- **鼠标备用**：结束双手识别后，在空间画布按住左键拖动可绘制自由 3D 曲线（或 2D 轮廓）；选择 / 橡皮擦 / 撤销 / 重做 / 删除选中 / 清空全部均可用。
 
-1. 先摆好双手，点左侧「▶ 开始双手识别」（自动开启摄像头，使用单个 `HandLandmarker`，`numHands = 2`）。
-2. **左手**：拇指与食指捏合进入 Orientation Control，手掌旋转带动 XYZ 坐标系旋转（Yaw / Pitch / Roll）；松开即锁定当前方位；左手离开画面时冻结方位，不自动归位。点「坐标系归中」可恢复初始方向。
-3. **右手**：捏合开始记录 Landmark 8 的三维轨迹，松开结束一条笔画；再次捏合开始新笔画。左右手状态完全独立，笔迹不会互连。
-4. **深度校准（单目近似估算，非真实测距）**：
-   - STEP 1：手掌放在参考距离（约 120 mm），点「记录参考」；
-   - STEP 3：手靠近摄像头使手掌投影明显变大，点「记录近距」；
-   - 系统以 Landmark 5–17 的手掌投影宽度配合 `PalmOrientation.facingFactor` 修正旋转造成的投影收缩，建立 `Z ≈ Z_ref × (W_ref / W_current)^s` 相对深度映射，并进行滤波、最大帧间跳变限制与边界钳制。
-   - 可调整工作空间宽 / 高 / 深、近远边界、深度灵敏度、管状直径（默认 2.0 mm）、平滑强度与「重置标定」。
-5. 笔画结束后自动生成 **Watertight 空间管状实体**（有真实端盖，不是 `THREE.Line`）。输出类型为 **空间曲线实体 Spatial Curve Model**，区别于二维拉伸的 **Extruded Solid Model**。
-6. 鼠标备用：在 3D 视口按住左键拖动可绘制 Z=0 平面空间曲线；橡皮擦、撤销、重做、删除选中笔迹、清空全部均可用。绘制中仅更新轻量预览线，笔画结束后才生成正式管状几何。
+### 2.4 三维模型（Model）
 
-### 2.3 三维模型（Model）
-
-- 统一管理四类模型：平面拉伸实体、带孔洞拉伸实体、多独立实体、空间曲线实体、定向草图实体。
-- 每个模型保留原始可编辑数据（轮廓 / 空间点 / 草图平面 / 参数），不是仅保存最终 Mesh。
-- 支持选择、隐藏、删除、重命名、撤销 / 重做、参数调整（厚度 / 管径 / 平滑强度）。
-- **打印检查**：对所有可见模型做有限坐标、退化三角形、Watertight 有向边配对检查，并执行独立 Binary STL 解析（边界边、非流形边、退化法线、包围盒）。
-- **导出统一 STL**：仅导出真实模型 Mesh；坐标轴、地面网格、工作空间框、手部骨架、指尖光标与预览线均不进入 STL。STL 不保存单位，切片软件请按 mm 导入。
+- 模型列表统一管理：`平面锁定实体`（2D 轮廓拉伸）、`空间曲线实体`（3D 管体）等，每项显示有效性、包围盒与三角形数。
+- 预览可旋转 / 缩放 / 平移；列表每项带导出勾选框，**导出所选 STL** 只作用于勾选子集，新模型默认勾选。
+- **打印检查**：对所选子集做有限坐标、退化三角形、Watertight 有向边配对检查，并独立解析导出的 Binary STL（边界边、非流形边、退化法线、包围盒）。
+- 导出统一 STL：仅包含真实模型 Mesh；坐标轴、平面辅助框、工作空间边界盒、手部骨架、笔尖光标与预览线均不进入 STL。STL 不保存单位，切片软件请按 mm 导入。
 
 ---
 
@@ -80,67 +69,71 @@ npm test        # node:test + tsx 单元测试
 
 ### 3.1 双手身份与镜像
 
-- `HandLandmarker` 输入**未镜像**的原始摄像头帧；`handedness` 因此表示被摄者真实左右手。
-- CSS 镜像显示与 Canvas 绘图坐标由 `CoordinateMapper` 单独处理；骨架叠加同样按显示镜像绘制并标注 `左手 L` / `右手 R`。
-- `HandIdentityManager` 结合 handedness、置信度与掌心轨迹连续性分配角色；双手交叉时短时误判会被轨迹连续性抑制，连续多帧确认后才允许交换。
+- `HandLandmarker` 输入**未镜像**的原始摄像头帧；`handedness` 表示被摄者真实左右手。
+- CSS 镜像显示与 Canvas 绘图坐标由 `CoordinateMapper` 单独处理；2D 骨架叠加按显示镜像绘制并标注 `左手 L` / `右手 R`。
+- `HandIdentityManager` 结合 handedness、置信度与掌心轨迹连续性分配角色；双手交叉时短时误判会被轨迹连续性抑制。
 - 每只手拥有独立的 `HandStateManager`（Tracking State、Pinch State、One Euro Filter、Last Detection Timestamp）。
 
 ### 3.2 空间坐标链
 
-`MediaPipe NormalizedLandmarks → Camera Coordinates (mm) → Calibrated Workspace Coordinates → User Coordinate Frame (Left Hand Quaternion) → Three.js World Coordinates`
+`MediaPipe NormalizedLandmarks → 屏幕笔尖（拇指+食指中点）→ 各向同性 One-Euro 平滑（屏幕）/ One-Euro（深度）→ 相机射线 ∩ z=深度平面 → Three.js World Coordinates`
 
-- `PalmOrientation` 使用关键点 0 / 5 / 9 / 17 构造正交手掌基并转为 `THREE.Quaternion`；`SpatialController` 计算 `Relative = CurrentPalm × Inverse(InitialPalm)`，经 `QuaternionFilter`（Slerp + 死区 + 最大角速度 + 大跳变拒绝）驱动 `CoordinateFrame`。
-- 右手空间点存入世界坐标，坐标系旋转只影响**后续**新点，历史轨迹不会跳动。
-- `WorldLandmarks` 仅用于手部局部结构与手掌姿态，不作为绝对世界坐标使用。
+- 3D 自由绘制使用 `overlay.unprojectScreenAtZ(px, py, worldZ)`：该点经当前相机投影后严格回到指尖屏幕像素，屏幕线与手一一对应。
+- 2D 平面模式用同一屏幕平滑后的笔尖 → 相机射线 ∩ 锁定平面（`orientedPlane`，随坐标系旋转）。
+- 坐标系旋转由 `AxisGrabController` 虚拟球模型驱动：`setFromUnitVectors(prevDir, ballDir)` 左乘坐标系，限速 35°/帧、死区 0.15°；`SpatialStrokeDocument.rotateAll` 将整段拖动烘焙为一条可撤销命令，历史笔画与模型同步旋转。
+- 左手旧版「手掌相对旋转」（`SpatialController`）仅保留给遗留定向草图代码，不再用于空间画布。
 
-### 3.3 多轮廓层级与绕向
+### 3.3 多轮廓层级与绕向（V1/V2 兼容）
 
-- `ContourHierarchy` 用点在多边形内 + 边界不相交构建包含树；深度 0 = Outer，1 = Hole，2 = Island，3 = Hole，依此类推（偶奇规则）。不按绘制顺序或单纯面积大小判断角色。
-- `ContourValidator` 检查闭合、自交、零面积、重复点、零边、孔洞越界、孔洞重叠、轮廓相交与非法嵌套；非法轮廓直接阻止建模。
-- `ContourClassifier.normalizeWinding` 依有符号面积统一外轮廓 CCW、孔洞 CW，并用 `THREE.ShapeUtils.isClockWise` 校验；每个填充轮廓（Outer / Island）建立一个 `THREE.Shape`，其直接 Hole 子轮廓加入 `shape.holes`，生成多个 `ExtrudeGeometry` 后合并。
+- `ContourHierarchy` 用点在多边形内 + 边界不相交构建包含树；深度 0 = Outer，1 = Hole，2 = Island…（偶奇规则）。
+- `ContourValidator` 检查闭合、自交、零面积、重复点、孔洞越界 / 重叠、轮廓相交与非法嵌套；`ContourRepair` 用布尔并集自动合并自交 / 重叠线条。
+- `ContourClassifier.normalizeWinding` 统一外轮廓 CCW、孔洞 CW，再生成 `THREE.Shape` + `ExtrudeGeometry`。
 
-### 3.4 空间管状实体与验证
+### 3.4 空间平滑与拐角保持（`SpatialSmoothing.ts`）
 
-- `SpatialTubeBuilder` 使用 `THREE.CatmullRomCurve3` + Frenet Frames 构建索引化管网格；开放曲线添加正确绕向的端盖，闭合曲线首尾环连接；生成后立即做 Watertight 校验，失败则禁止进入模型与导出。
-- `STLExporterManager.exportGroupBinaryStl` 逐模型校验并序列化，合并为单一 Binary STL，再由 `parseBinaryStl` 独立解析检查边界边与非流形边。
+1. 1 mm 弧长重采样 → 3 遍二项预平滑得 `dense0`。
+2. `detectLineCorners(dense0)`：双带直线拟合（近带 [2, 9] mm）+ 间隙集中度 + 远带 [9, 15] mm 饱和比 → 拐角候选与两带交点顶点。
+3. `refineCorner3d` / `cornerTurnDeg` 精化顶点与真实转角，按 34° 门槛与 4 mm 间隔去重。
+4. 有拐角：以顶点切段，每段切掉两侧 3 mm 后 `adaptiveSmoothDense`（2 遍二项基底、每点按弦 RMS 容差选最大窗口 `k`、`kField` 3 点二项平滑、`k<1.2` 回退基底、高斯核 σ = k/1.5），3 mm 重采样拼回；无拐角：整段自适应平滑 + `rdp3d(eps = 0.5 + 0.0175·level)`。
+5. `densifyCorners3d`：3 mm 中心线重采样到 1 mm 再跑一次拐角检测，把顶点映射回原索引并在两侧 0.7 mm 插点。
+
+验证指标（12 seeds，level 35，1.4 px 噪声 + z 扰动，旧管线 → 新管线）：60° 拐角 24~38° → **55~68°**、顶点偏离 2.36 → 0.50 mm；90° 39~62° → **85~96°**、3.04 → 0.46 mm；140° 81~114° → **134~145°**；R18 圆弧最大偏离 1.47 → 0.82 mm；R8 2.18 → 0.89 mm；直线 rms 0.25 → 0.27 mm。
 
 ---
 
-## 4. 测试报告（2026-12-30，Windows 11 / Chrome / 集成显卡）
+## 4. 测试报告（2026-12-30，Windows 11 / Chrome）
 
 | 测试项目 | 状态 | 证据 |
 |---|---|---|
-| 原有 34 项测试 | **PASS** | 完整保留，无删除 |
-| `npm run build` | **PASS** | `tsc --noEmit` + `vite build`，67 modules |
-| `npm test` | **PASS** | **72 / 72**（17 suites），含新增 38 项 |
-| 多孔洞生成（圆环 / 三孔板） | **PASS** | 单元测试射线验证真实贯穿空腔；浏览器演示角色识别正确 |
-| 多独立实体 | **PASS** | 2 个分离封闭实体，STL 拓扑 Watertight |
-| Nested Islands / 多层嵌套 | **PASS** | 4 层嵌套、孔内岛状实体均正确 |
-| 无效轮廓（越界孔 / 孔重叠 / 外轮廓相交 / 自交） | **PASS** | 全部正确报错并阻止建模 |
-| 空间曲线生成与端盖 | **PASS** | 开放 / 闭合管均 Watertight，直径 2.5 mm 精确 |
-| 左手方向控制 / 相对旋转 / 冻结 / 跳变拒绝 | **AUTOMATED TEST: PASS** | 合成关键点单元测试；`MANUAL WEBCAM TEST: NOT TESTED` |
-| 双手识别 / 身份匹配 / 顺序变化 / 单手丢失 | **AUTOMATED TEST: PASS** | 合成关键点单元测试；`MANUAL WEBCAM TEST: NOT TESTED` |
-| 右手三维绘图 / 深度标定 / 三维滤波 | **AUTOMATED TEST: PASS** | 合成关键点单元测试；`MANUAL WEBCAM TEST: NOT TESTED` |
-| 实手双手交叉、实手 Pinch 阈值微调 | **NOT TESTED** | 需要真人在摄像头前实测 |
-| STL 导出 / Watertight | **PASS** | Chrome Headless CDP 端到端导出 3 份 STL，独立解析均 0 边界边 / 0 非流形边 / 0 退化法线 |
+| `npx tsc --noEmit` | **PASS** | 0 错误 |
+| `npm run build` | **PASS** | `tsc --noEmit` + `vite build`，90 modules |
+| `npm test` | **PASS** | **125 / 125**（24 suites） |
+| 左手抓轴（虚拟球立体旋转） | **PASS** | X 轴下拖离屏 3D（x.y<−0.3、Z 轴离开屏幕平面）；Y 轴倒向观察者再翻下；Z 点手柄；离轴 5 px 不跳变；单帧 ≤35°；刚体正交、原点锁定 |
+| 拐角 / 锐角保持 | **PASS** | clean 60/90/140°、含噪 45°（≥32°）、含噪 60/90° 多 seed、level 0/35/70 均保留 90°；圆弧不撕裂；拐角管体 Watertight 且到达顶点 |
+| 各向同性 One-Euro | **PASS** | 静止降噪、直线滞后 < 2.5、R50 圆弧径向误差 < 1.5 mm、0/30/45° 旋转一致 |
+| 屏幕对齐笔尖 / 手部丢失清空光标 | **PASS** | `tests/SpatialDrawing.test.ts`（真实 PerspectiveCamera 反投影） |
+| 手部骨架叠加层可见性 | **PASS** | headless 注入合成双手 + 连续 10 次 `updateMapping` 后 2D 画布仍有 teal/orange/dark 像素（`output/v23_3-check/`） |
+| 预览线加粗 | **PASS** | 浏览器内对象校验：`Line2`、`linewidth=5`、resolution=[视口 CSS 宽高]，松开后隐藏（`output/v23_3-check/`） |
+| STL 导出 / Watertight | **PASS** | CDP 端到端导出：所选 1 个 = 2416 三角形；全选 3 个 = 3876 三角形（=132+2416+1328），独立解析 0 边界边 / 0 非流形边 / 0 退化法线 |
+| 真人手部交互（抓 Y/Z 手感、锐角笔迹、骨架贴合度） | **NOT TESTED** | 需真人在摄像头前实测 |
 | 切片软件导入 | **NOT TESTED** | 本机未安装 Bambu Studio / PrusaSlicer / Cura |
 
-CDP 端到端实测（fake camera，0 JS 异常 / 0 console error）：V1 演示→拉伸→导出（2652 三角形，80×60×5 mm）；4 类多轮廓演示；打印检查 PASS；空间鼠标备用绘图；统一模型列表 2 个模型；统一 STL 导出（5372 三角形，Watertight）；定向草图控件与 V1 主线返回。
+CDP 端到端实测（fake camera，`output/v23_2-screens/`，0 JS 异常 / 0 console error）：2D 平面闭合轮廓 → 132 三角形 Watertight；3D 波浪曲线 → 2416 三角形；3D 90° 拐角笔画 → 1328 三角形 Watertight；模型视图 3 个模型、勾选子集导出、打印检查 PASS、全选导出 3876 三角形 Watertight。
 
 ---
 
 ## 5. 已知限制
 
-1. 第一版空间输出为**具有实体直径的三维管状曲线**，不做任意三维线框到填充实体的曲面重建，也不实现布尔并 / 减 / 交。
-2. 普通摄像头无深度传感器，Z 为手掌投影尺度的**相对估算**，依赖用户标定，不能作为精确绝对距离；建议以鼠标备用绘图或定向草图获得高精度尺寸。
-3. 双手交叉、快速遮挡和极端光照下的身份稳定性需要实手人工验证；默认捏合阈值 0.28 / 0.42 可能需按摄像头与光照微调。
-4. 不提供节点级拖拽编辑；提供轮廓 / 笔画级选择、显隐、删除、角色覆盖与参数重建。
-5. 未在切片软件中实际导入与切片。
+1. 空间输出为**具有实体直径的三维管状曲线**；2D 平面轮廓拉伸为实体；不做任意三维曲面重建与布尔并 / 减 / 交。
+2. 普通摄像头无深度传感器，Z 为手掌投影尺度的**相对估算**，依赖用户标定，不能作为精确绝对距离；高精度尺寸建议用鼠标备用绘图或 2D 平面模式。
+3. 小角度拐角（< 35°）可能被判为圆弧而轻度平滑；R18 这类小圆弧在中速下约 1~2/10 次可能误检拐角（表现为轻微折顿）；圆弧拐角保持与圆滑度之间为参数取舍。
+4. 各向同性屏幕滤波下，与运动垂直方向的残留抖动约 1.8 px（旧各向异性滤波约 0.2 px），用于换取圆弧不被拉弯与旋转不变性。
+5. 双手交叉、快速遮挡和极端光照下的身份稳定性以及捏合阈值（默认 0.28 / 0.42）需实手微调；未在切片软件中实际导入与切片。
 
 ---
 
 ## 6. Git 状态（交付时）
 
 - Branch：`main`；Remote：`origin https://github.com/roderickchan23/awesome-air-draw-3d.git`
-- 基线提交：`0c6c20f v1`；**未执行 commit 或 push**。
-- 工作区包含 V1 的 9 个未提交修改、6 个 V2 扩展修改的现有文件（`src/camera/{HandTracker,SkeletonRenderer}.ts`、`src/export/STLExporterManager.ts`、`src/modeling/{ExtrusionBuilder,Preview3D}.ts`、`tests/assertHelpers.ts`），以及 V2 新增模块：`src/camera/{BimanualTypes,HandIdentityManager,HandStateManager,BimanualGestureManager}.ts`、`src/spatial/*`、`src/geometry/{ContourSet,ContourHierarchy,ContourClassifier,ContourValidator,ContourManager}.ts`、`src/modeling/{SpatialTubeBuilder,OrientedSketchBuilder,ModelDocument,ModelManager}.ts`、`src/export/STLValidation.ts`、`src/ui/{HandStatusPanel,ContourManagerPanel,SpatialSettingsPanel,SpatialWorkspace,ModelManagerPanel}.ts`、`src/v2/V2Controller.ts`，以及 `tests/{MultiContour,BimanualRecognition,SpatialController,SpatialDrawing,ModelAndOrientedSketch}.test.ts`。
+- 最近提交：`ac4f100 v4`（含 V2.1 ~ V2.3.2 代码、报告与 `output/` 验证产物）。
+- 当前工作区未提交（V2.3.3）：`README.md`、`src/ui/CameraOverlayWorkspace.ts`（手部骨架叠加层重做 + 预览线改 `Line2` 5 px + canvas 尺寸同步修复），以及 `output/v23_2-screens/`、`output/v23_3-check/` 下重新生成的验证结果。提交与推送由用户自行完成。
