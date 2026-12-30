@@ -29,6 +29,7 @@ export interface AppSettings {
   pinchStabilizeFrames: number;
   pinchSmoothing: number;
   autoCpuFallback: boolean;
+  autoStopOnClosed: boolean;
   minCutoff: number;
   beta: number;
   dCutoff: number;
@@ -60,6 +61,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   pinchStabilizeFrames: 2,
   pinchSmoothing: 0.45,
   autoCpuFallback: true,
+  autoStopOnClosed: true,
   minCutoff: 1.2,
   beta: 0.05,
   dCutoff: 1.0,

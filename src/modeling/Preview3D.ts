@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { createAxisGizmo } from '../spatial/CoordinateFrame';
 
 export type ViewProjection = 'perspective' | 'orthographic';
 
@@ -13,6 +14,11 @@ export class Preview3D {
   private readonly axes: THREE.AxesHelper;
   private readonly resizeObserver: ResizeObserver;
   private mesh: THREE.Mesh | null = null;
+  private displayMeshes: THREE.Mesh[] = [];
+  private frameGizmo: THREE.Group | null = null;
+  private workspaceBox: THREE.Box3Helper | null = null;
+  private cursorMesh: THREE.Mesh | null = null;
+  private previewLine: THREE.Line | null = null;
   private material: THREE.MeshStandardMaterial;
   private projection: ViewProjection = 'perspective';
   private wireframe = false;
@@ -99,6 +105,81 @@ export class Preview3D {
       this.mesh.geometry.dispose();
       this.mesh = null;
     }
+    for (const mesh of this.displayMeshes) this.scene.remove(mesh);
+    this.displayMeshes = [];
+  }
+
+  /** Displays multiple genuine model meshes (geometry ownership stays with caller). */
+  setMeshes(meshes: readonly THREE.Mesh[]): void {
+    this.clearMesh();
+    this.displayMeshes = meshes.slice();
+    for (const mesh of this.displayMeshes) this.scene.add(mesh);
+    this.autoFrame();
+  }
+
+  /** Sets the left-hand controlled XYZ axis gizmo orientation. */
+  setCoordinateFrame(quaternion: THREE.Quaternion | null): void {
+    if (!quaternion) {
+      if (this.frameGizmo) this.frameGizmo.visible = false;
+      return;
+    }
+    if (!this.frameGizmo) {
+      this.frameGizmo = createAxisGizmo(55);
+      this.scene.add(this.frameGizmo);
+    }
+    this.frameGizmo.visible = true;
+    this.frameGizmo.quaternion.copy(quaternion);
+  }
+
+  /** Visualizes the calibrated 3D workspace bounds (helper, never exported). */
+  setWorkspaceBounds(size: THREE.Vector3 | null): void {
+    if (this.workspaceBox) {
+      this.scene.remove(this.workspaceBox);
+      this.workspaceBox.geometry.dispose();
+      (this.workspaceBox.material as THREE.Material).dispose();
+      this.workspaceBox = null;
+    }
+    if (!size) return;
+    const half = size.clone().multiplyScalar(0.5);
+    const box = new THREE.Box3(half.clone().negate(), half);
+    this.workspaceBox = new THREE.Box3Helper(box, 0x8fa8c0);
+    this.workspaceBox.name = 'workspaceBoundsHelper';
+    this.scene.add(this.workspaceBox);
+  }
+
+  /** Shows the right-hand fingertip position in world coordinates. */
+  setCursor(point: THREE.Vector3 | null): void {
+    if (!this.cursorMesh) {
+      this.cursorMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(2.6, 12, 10),
+        new THREE.MeshBasicMaterial({ color: 0xf6ad55 })
+      );
+      this.cursorMesh.name = 'handCursorHelper';
+      this.scene.add(this.cursorMesh);
+    }
+    if (!point) {
+      this.cursorMesh.visible = false;
+      return;
+    }
+    this.cursorMesh.visible = true;
+    this.cursorMesh.position.copy(point);
+  }
+
+  /** Lightweight live preview line (never used for STL export). */
+  setPreviewLine(points: readonly THREE.Vector3[] | null): void {
+    if (this.previewLine) {
+      this.scene.remove(this.previewLine);
+      this.previewLine.geometry.dispose();
+      (this.previewLine.material as THREE.Material).dispose();
+      this.previewLine = null;
+    }
+    if (!points || points.length < 2) return;
+    this.previewLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(points.map((p) => p.clone())),
+      new THREE.LineBasicMaterial({ color: 0x2b7cd3 })
+    );
+    this.previewLine.name = 'spatialStrokePreview';
+    this.scene.add(this.previewLine);
   }
 
   setWireframe(enabled: boolean): void {
@@ -139,9 +220,10 @@ export class Preview3D {
   }
 
   autoFrame(): void {
-    const box = this.mesh
-      ? new THREE.Box3().setFromObject(this.mesh)
-      : new THREE.Box3(new THREE.Vector3(-40, -30, 0), new THREE.Vector3(40, 30, 5));
+    const box = new THREE.Box3();
+    if (this.mesh) box.expandByObject(this.mesh);
+    for (const m of this.displayMeshes) box.expandByObject(m);
+    if (box.isEmpty()) box.set(new THREE.Vector3(-40, -30, 0), new THREE.Vector3(40, 30, 5));
     const size = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 10);
     const groundY = box.min.y - maxDim * 0.02;
@@ -197,6 +279,20 @@ export class Preview3D {
     (this.grid.material as THREE.Material).dispose();
     this.axes.geometry.dispose();
     (this.axes.material as THREE.Material).dispose();
+    this.setWorkspaceBounds(null);
+    this.setPreviewLine(null);
+    if (this.frameGizmo) {
+      this.frameGizmo.traverse((o) => {
+        if (o instanceof THREE.Mesh || o instanceof THREE.Line) {
+          o.geometry.dispose();
+          (o.material as THREE.Material).dispose();
+        }
+      });
+    }
+    if (this.cursorMesh) {
+      this.cursorMesh.geometry.dispose();
+      (this.cursorMesh.material as THREE.Material).dispose();
+    }
     this.controls.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();

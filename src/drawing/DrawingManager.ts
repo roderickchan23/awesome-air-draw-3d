@@ -140,6 +140,8 @@ export class DrawingManager {
     timestampMs: number,
     stale = false
   ): void {
+    // Never let a camera frame interrupt an active mouse stroke.
+    if (this.mouseDrawing) return;
     const wasTrackingLost = this.trackingLost;
     this.handDetected = pinch.handDetected;
     this.pinchDetected = pinch.pinching;
@@ -154,9 +156,9 @@ export class DrawingManager {
     }
 
     if (!rawIndexTip || !pinch.handDetected) {
-      // Genuine loss: terminate the stroke immediately; never bridge the gap.
+      // Genuine loss: terminate camera strokes immediately; never bridge the gap.
       this.trackingLost = false;
-      if (this.strokes.currentStroke) {
+      if (this.inputSource === 'camera' && this.strokes.currentStroke) {
         this.strokes.finishStroke();
         this.filter.reset();
         this.onChange?.();
@@ -223,7 +225,7 @@ export class DrawingManager {
     const canvas = this.renderer.canvas;
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* synthetic or already-released pointer */ }
       const p = this.mapper.fromPointerEvent(e, canvas);
       this.inputSource = 'mouse';
       this.fingertip = p;

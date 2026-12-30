@@ -11,17 +11,25 @@
       <header class="topbar">
         <div class="brand">
           <span class="brand-mark">AIRDRAW</span><span class="brand-3d">3D</span>
-          <span class="brand-sub">v1.0</span>
+          <span class="brand-sub">v2.0</span>
         </div>
-        <nav class="step-nav" id="stepNav">
+        <nav class="mode-nav" id="modeNav" aria-label="工作模式">
+          <button data-mode="sketch" class="active">平面草图</button>
+          <button data-mode="spatial">空间绘画</button>
+          <button data-mode="model">三维模型</button>
+        </nav>
+        <nav class="step-nav hidden" id="stepNav">
           <button data-stage="draw" class="active"><span class="step-num">01</span> 画平面图形</button>
           <button data-stage="build"><span class="step-num">02</span> 拉伸成立体</button>
         </nav>
         <div class="top-status">
+          <span class="chip" id="chipLeftHand">左手：—</span>
+          <span class="chip" id="chipRightHand">右手：—</span>
+          <span class="chip" id="chipCapture">识别：未开始</span>
           <span class="chip" id="chipCamera">摄像头：关闭</span>
           <span class="chip" id="chipHand">手部：—</span>
           <span class="chip chip-project">AirDraw3D</span>
-          <button class="btn btn-export" id="topExport">导出 STL</button>
+          <button class="btn btn-export" id="topExport" disabled>导出 STL</button>
         </div>
       </header>
 
@@ -36,9 +44,17 @@
                 <h1 id="cameraViewTitle">画一个平面图形</h1>
               </div>
               <div class="view-actions">
+                <button class="btn" id="btnToggleContours" data-action="toggleContours">多轮廓 / 孔洞</button>
+                <button class="btn" id="btnOrientedSketch" data-action="toggleOrientedSketch">定向草图（左手定向）</button>
                 <button class="btn btn-warn hidden" id="btnConfirmExtrudeHeader" data-action="confirmAndExtrude">连接首尾并拉伸</button>
                 <button class="btn btn-primary btn-big" id="btnExtrudeHeader" data-action="extrudeNow">画好了 → 拉伸成立体</button>
               </div>
+            </div>
+            <div class="oriented-controls hidden" id="orientedControls">
+              <span>定向草图已开启：左手捏合旋转草图平面，右手在该平面画外轮廓 / 孔洞</span>
+              <button class="btn" data-action="finishOrientedContour">完成当前轮廓</button>
+              <button class="btn btn-primary" data-action="buildOrientedModel">生成定向实体</button>
+              <button class="btn btn-subtle" data-action="toggleOrientedSketch">退出定向草图</button>
             </div>
             <div class="stage-layout">
               <div class="stage-shell" id="cameraStage">
@@ -52,9 +68,10 @@
                   </div>
                 </div>
                 <div class="stage-pane drawing-pane" id="drawingPane">
-                  <canvas id="drawingCanvas"></canvas>
+                  <canvas id="drawingCanvas" role="img" aria-label="平面绘图区：可用鼠标按住左键拖动绘制，或开启摄像头后用手势绘制"></canvas>
                   <div class="pane-tag">平 面 绘 图 区</div>
                 </div>
+                <div class="capture-badge" id="captureBadge" aria-live="polite">手势识别未开始 · 准备好手后点「开始识别」</div>
               </div>
               <div class="live-card">
                 <h3>当前状态</h3>
@@ -69,11 +86,13 @@
                 <div class="kv"><span>断连恢复</span><span id="liveRecoveries">0 次</span></div>
                 <div class="live-help">
                   <b>怎么操作</b>
-                  <p><b>1.</b> 捏合拇指与食指开始画，松开结束。也可以直接用鼠标画。<br/>
-                     <b>2.</b> 画完点「画好了 → 拉伸成立体」，程序自动把抖动抹平、把首尾接上，并生成 3D 实体。<br/>
-                     <b>3.</b> 在第 2 步调整长、宽、厚度，导出 STL。</p>
+                  <p><b>1.</b> 先把手摆好，点右侧「开始识别」；捏合拇指与食指开始画，松开暂停。<br/>
+                     <b>2.</b> 画完闭合图形会自动停止识别；或点「结束识别」手动停。<br/>
+                     <b>3.</b> 点「画好了 → 拉伸成立体」，在第 2 步调长宽厚度并导出 STL。<br/>
+                     也可以全程用鼠标在画布上拖动画；多轮廓/孔洞请使用「轮廓管理器」。</p>
                 </div>
               </div>
+              <aside class="v2-panel hidden" id="contourPanel"></aside>
             </div>
           </section>
 
@@ -109,6 +128,27 @@
                 <div id="hudDimensions">—</div>
                 <div class="hud-sub" id="hudStatus">暂无有效模型</div>
               </div>
+              <aside class="v2-panel model-panel hidden" id="modelPanel"></aside>
+            </div>
+          </section>
+
+          <section class="view hidden" id="view-spatial">
+            <div class="view-header">
+              <div>
+                <span class="view-kicker">模式 2 / 3 — 双手空间交互</span>
+                <h1>空间绘画</h1>
+              </div>
+              <div class="view-hint">左手 = 空间控制器（旋转坐标系） · 右手 = 绘画手（捏合画空间曲线）</div>
+            </div>
+            <div class="v2-layout">
+              <aside class="v2-sidebar" id="spatialTools"></aside>
+              <div class="v2-center">
+                <div class="spatial-viewport" id="spatialViewport"></div>
+                <div class="spatial-badge" id="spatialBadge" aria-live="polite">双手识别未开始 · 点左侧「开始双手识别」</div>
+                <div class="spatial-hud" id="spatialHud">右手食指尖：—</div>
+                <div class="hand-status" id="handStatusPanel"></div>
+              </div>
+              <aside class="v2-sidebar" id="spatialSettings"></aside>
             </div>
           </section>
         </main>
@@ -127,7 +167,7 @@
         <span class="status-item"><b>导出</b> <span data-status="export">就绪</span></span>
       </footer>
     </div>
-    <div class="toast-container" id="toasts"></div>
+    <div class="toast-container" id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

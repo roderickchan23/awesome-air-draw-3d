@@ -7,6 +7,8 @@ import type { DrawingStatus } from '../drawing/DrawingState';
 export type PanelAction =
   | 'toggleCamera'
   | 'switchCamera'
+  | 'startCapture'
+  | 'stopCapture'
   | 'pauseDrawing'
   | 'finishStroke'
   | 'undo'
@@ -33,14 +35,18 @@ const TEMPLATE = `
 <section class="prop-section" data-panel="draw">
   <h2>第 1 步 · 画平面图形</h2>
   <div class="prop-row prop-btn-row">
-    <button class="btn btn-primary" data-action="toggleCamera" id="btnCameraToggle">开启摄像头</button>
+    <button class="btn" data-action="toggleCamera" id="btnCameraToggle">开启摄像头</button>
     <button class="btn" data-action="switchCamera" id="btnSwitchCamera">切换设备</button>
   </div>
-  <p class="plain-hint">对着摄像头捏合拇指与食指画线；也可以直接用鼠标在画布上拖动画，或点下面的演示图形。</p>
+  <div class="prop-row prop-btn-row">
+    <button class="btn btn-start" data-action="startCapture" id="btnStartCapture">▶ 开始识别</button>
+    <button class="btn btn-stop" data-action="stopCapture" id="btnStopCapture" disabled>■ 结束识别</button>
+  </div>
+  <label class="check"><input type="checkbox" data-setting="autoStopOnClosed" /> <span>画出闭合图形后自动结束识别</span></label>
+  <p class="plain-hint">先摆好手，再点「开始识别」；捏合拇指与食指开始画、松开结束笔画。也可以直接用鼠标在画布上拖动画。</p>
   <button class="btn btn-primary btn-big btn-block" data-action="extrudeNow">画好了 → 拉伸成立体</button>
   <button class="btn btn-warn btn-block hidden" id="btnConfirmGap" data-action="confirmAndExtrude">首尾没接上，连接首尾并拉伸</button>
   <div class="prop-row prop-btn-row top-gap">
-    <button class="btn" data-action="pauseDrawing" id="btnPause">暂停</button>
     <button class="btn" data-action="finishStroke">结束笔画</button>
     <button class="btn" data-action="undo">撤销</button>
     <button class="btn" data-action="redo">重做</button>
@@ -55,7 +61,7 @@ const TEMPLATE = `
   </div>
   <div class="prop-row prop-btn-row">
     <button class="btn" data-action="demoPolygon">不规则多边形</button>
-    <button class="btn btn-subtle" data-action="resetDemo">重置演示</button>
+    <button class="btn btn-subtle" data-action="resetDemo">清空演示</button>
   </div>
 
   <details class="prop-advanced">
@@ -94,6 +100,7 @@ const TEMPLATE = `
         <input type="number" step="0.001" min="0.001" max="0.05" data-setting="minPointDistance" />
       </label>
       <h3>摄像头与显示</h3>
+      <button class="btn btn-block" data-action="pauseDrawing" id="btnPause">暂停绘图</button>
       <label class="field"><span>分辨率</span>
         <select data-setting="cameraResolution">
           <option value="640x480">640 × 480 (4:3)</option>
@@ -304,9 +311,19 @@ export class PropertiesPanel {
     if (switchBtn) switchBtn.disabled = !running;
   }
 
+  setCaptureState(active: boolean): void {
+    const start = this.root.querySelector<HTMLButtonElement>('#btnStartCapture');
+    const stop = this.root.querySelector<HTMLButtonElement>('#btnStopCapture');
+    if (start) {
+      start.disabled = active;
+      start.textContent = active ? '识别中…' : '▶ 开始识别';
+    }
+    if (stop) stop.disabled = !active;
+  }
+
   setPauseLabel(paused: boolean): void {
     const btn = this.root.querySelector<HTMLButtonElement>('#btnPause');
-    if (btn) btn.textContent = paused ? '继续' : '暂停';
+    if (btn) btn.textContent = paused ? '继续绘图' : '暂停绘图';
   }
 
   updateStrokeSelector(count: number, selectedIndex: number): void {

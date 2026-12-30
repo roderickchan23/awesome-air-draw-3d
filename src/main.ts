@@ -19,6 +19,7 @@ import { Toolbar, type ToolId } from './ui/Toolbar';
 import { Workspace } from './ui/Workspace';
 import { DEFAULT_SETTINGS, type AppSettings, type WorkspaceStage } from './utils/Constants';
 import { distance } from './utils/MathUtils';
+import { V2Controller } from './v2/V2Controller';
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -51,6 +52,7 @@ class AirDrawApp {
   private readonly toolbar: Toolbar;
   private readonly properties: PropertiesPanel;
   private readonly workspace: Workspace;
+  private readonly v2: V2Controller;
 
   private tracker: HandTracker | null = null;
   private scaled: ScaledContour | null = null;
@@ -59,6 +61,7 @@ class AirDrawApp {
   private modelError: string | null = null;
   private confirmLongGap = false;
   private confirmGapVisible = false;
+  private captureActive = false;
   private lastProcessed: ProcessedContour | null = null;
   private centerObject = true;
   private lastOriginalAspect = 1;
@@ -107,11 +110,29 @@ class AirDrawApp {
 
     this.properties.sync(this.settings);
     this.properties.setStage('draw');
+    this.properties.setCaptureState(false);
     this.workspace.setSplitView(this.settings.splitView);
     this.drawingManager.setOverlayMode(!this.settings.splitView);
     this.workspace.setStageAspect(4 / 3);
     this.drawingManager.render();
     this.recomputeGeometry();
+
+    this.v2 = new V2Controller({
+      getVideo: () => this.video,
+      getCameraManager: () => this.cameraManager,
+      getTracker: () => this.tracker,
+      getSettings: () => this.settings,
+      getPreview3D: () => this.preview3D,
+      ensurePreview3D: () => {
+        this.ensurePreview3D();
+        return this.preview3D;
+      },
+      getSkeletonOverlay: () => this.skeletonRenderer,
+      notify: (title, type, detail, ms) => this.notifications.show(title, type, detail, ms),
+      stopV1Capture: () => { if (this.captureActive) void this.setCaptureActive(false, false); },
+      setExportEnabled: (enabled) => this.setExportButtonsEnabled(enabled)
+    });
+    this.v2.setV1StrokesProvider(() => this.getClosedStrokesForV2());
 
     // Bind action buttons outside the properties panel (view headers, advanced design view).
     document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
@@ -120,6 +141,7 @@ class AirDrawApp {
     });
 
     byId('topExport').addEventListener('click', () => this.exportStl());
+    this.updateLiveUi(performance.now(), true);
     window.addEventListener('resize', () => {
       this.drawingRenderer.resize();
       this.skeletonRenderer.resize();
@@ -130,6 +152,29 @@ class AirDrawApp {
     window.addEventListener('beforeunload', () => this.dispose());
 
     this.startRenderLoop();
+  }
+
+  /** Feeds all closed V1 canvas strokes into the V2 multi-contour system. */
+  private getClosedStrokesForV2(): import('./utils/Constants').Point2D[][] {
+    const out: import('./utils/Constants').Point2D[][] = [];
+    const candidates: Array<readonly import('./utils/Constants').Point2D[]> = [...this.drawingManager.strokes.committedStrokes];
+    if (this.drawingManager.strokes.currentStroke) candidates.push(this.drawingManager.strokes.currentStroke);
+    for (const stroke of candidates) {
+      if (stroke.length < 3) continue;
+      const alreadyClosed = distance(stroke[0], stroke[stroke.length - 1]) < 1e-6;
+      const processed = processContour(stroke, {
+        minPointDistance: this.settings.minPointDistance,
+        maxPointJump: this.settings.maxPointJump,
+        rdpEpsilon: this.settings.rdpEpsilon,
+        smoothingIntensity: this.settings.smoothingIntensity,
+        smoothingMode: this.settings.smoothingMode,
+        closure: alreadyClosed ? 'manual' : 'auto',
+        autoCloseThreshold: Math.max(0.12, this.settings.autoCloseThreshold),
+        confirmLongGap: true
+      });
+      if (processed.closed && processed.validation.valid) out.push(processed.points);
+    }
+    return out;
   }
 
   private onStageChange(stage: WorkspaceStage): void {
@@ -149,8 +194,8 @@ class AirDrawApp {
     if (stage === 'build') this.ensurePreview3D();
   }
 
-  private ensurePreview3D(): void {
-    if (this.preview3D) return;
+  private ensurePreview3D(): Preview3D | null {
+    if (this.preview3D) return this.preview3D;
     try {
       this.preview3D = new Preview3D(this.previewContainer);
       if (this.extrusion) {
@@ -160,15 +205,13 @@ class AirDrawApp {
     } catch (err) {
       this.notifications.show('3D 预览不可用', 'error', (err as Error).message, 0);
     }
+    return this.preview3D;
   }
 
   private onToolbarAction(tool: ToolId): void {
-    this.toolbar.setActive(tool);
+    // Only mode buttons (draw / extrude) retain an active state; commands do not.
+    if (this.toolbar.isMode(tool)) this.toolbar.setActive(tool);
     switch (tool) {
-      case 'camera':
-        if (this.cameraManager.isRunning) this.stopCamera();
-        else void this.startCamera();
-        break;
       case 'draw':
         this.workspace.setStage('draw');
         this.onStageChange('draw');
@@ -191,6 +234,44 @@ class AirDrawApp {
     }
   }
 
+  /** Explicit start/stop of hand-driven drawing so the user can prepare their hand first. */
+  private async setCaptureActive(active: boolean, announce = true): Promise<void> {
+    if (active === this.captureActive) return;
+    if (active && !this.cameraManager.isRunning) {
+      await this.startCamera();
+      if (!this.cameraManager.isRunning) return;
+    }
+    this.captureActive = active;
+    if (active) {
+      this.drawingManager.setPaused(false);
+      this.properties.setPauseLabel(false);
+      this.gestureDetector.reset();
+      this.drawingManager.resetFilters();
+    } else {
+      this.drawingManager.finishStroke();
+      this.gestureDetector.reset();
+    }
+    this.properties.setCaptureState(active);
+    this.updateLiveUi(performance.now(), true);
+    if (announce) {
+      if (active) {
+        this.notifications.show(
+          '手势识别已开始',
+          'success',
+          '捏合拇指与食指开始画，松开结束笔画；画出闭合图形后会自动停止识别。',
+          4000
+        );
+      } else {
+        this.notifications.show(
+          '手势识别已结束',
+          'info',
+          '点「画好了 → 拉伸成立体」生成 3D 实体，或再次点「开始识别」继续画。',
+          4000
+        );
+      }
+    }
+  }
+
   private configureGesture(): void {
     this.gestureDetector.configure({
       startThreshold: this.settings.pinchStartThreshold,
@@ -200,6 +281,7 @@ class AirDrawApp {
       stabilizeFrames: this.settings.pinchStabilizeFrames,
       graceMs: this.settings.handLossGraceMs
     });
+    this.v2?.configure();
   }
 
   private onSettingChange(key: keyof AppSettings, value: number | string | boolean): void {
@@ -301,6 +383,7 @@ class AirDrawApp {
   }
 
   private onPanelAction(action: PanelAction): void {
+    if (this.v2.handlePanelAction(action)) return;
     switch (action) {
       case 'toggleCamera':
         if (this.cameraManager.isRunning) this.stopCamera();
@@ -308,6 +391,12 @@ class AirDrawApp {
         break;
       case 'switchCamera':
         void this.switchCamera();
+        break;
+      case 'startCapture':
+        void this.setCaptureActive(true);
+        break;
+      case 'stopCapture':
+        void this.setCaptureActive(false);
         break;
       case 'pauseDrawing':
         this.drawingManager.setPaused(!this.drawingManager.isPaused);
@@ -344,7 +433,7 @@ class AirDrawApp {
         this.drawingManager.resetDemo();
         this.modelError = null;
         this.recomputeGeometry();
-        this.notifications.show('演示已重置', 'info', undefined, 2000);
+        this.notifications.show('演示已清空', 'info', undefined, 2000);
         break;
       case 'extrudeNow':
         this.extrudeNow();
@@ -412,6 +501,11 @@ class AirDrawApp {
     this.confirmGapVisible = visible;
     this.properties.setConfirmGapVisible(visible);
     byId('btnConfirmExtrudeHeader').classList.toggle('hidden', !visible);
+  }
+
+  private setExportButtonsEnabled(enabled: boolean): void {
+    this.properties.setExportEnabled(enabled);
+    byId<HTMLButtonElement>('topExport').disabled = !enabled;
   }
 
   /** One-click transition from the 2D sketch to the extruded 3D solid. */
@@ -525,8 +619,11 @@ class AirDrawApp {
   }
 
   private stopCamera(): void {
+    this.captureActive = false;
+    this.properties.setCaptureState(false);
     this.cameraManager.stop();
     this.gestureDetector.reset();
+    this.v2.resetTracking();
     this.drawingManager.handleCameraFrame(null, NO_HAND_STATE, performance.now());
     this.skeletonRenderer.render(null, this.settings.mirrorCamera, this.settings.showSkeleton);
     this.cameraPane.classList.remove('running');
@@ -557,6 +654,20 @@ class AirDrawApp {
     );
     this.confirmLongGap = false;
     this.recomputeGeometry();
+    if (
+      this.captureActive &&
+      this.settings.autoStopOnClosed &&
+      this.lastProcessed?.closed &&
+      this.lastProcessed.validation.valid
+    ) {
+      void this.setCaptureActive(false, false);
+      this.notifications.show(
+        '已画出闭合图形，自动结束识别',
+        'success',
+        '现在点「画好了 → 拉伸成立体」即可生成 3D 实体。',
+        5000
+      );
+    }
   }
 
   private scheduleRecompute(): void {
@@ -581,7 +692,7 @@ class AirDrawApp {
       this.properties.setGeometryReport(null, null);
       this.properties.setModelReport(null);
       this.setConfirmGapUi(false);
-      this.properties.setExportEnabled(false);
+      this.setExportButtonsEnabled(false);
       this.statusBar.update({ geometry: '无轮廓', dimensions: '—', export: '就绪' });
       byId('hudDimensions').textContent = '—';
       byId('hudStatus').textContent = '暂无有效模型';
@@ -617,10 +728,12 @@ class AirDrawApp {
       this.modelValidation = null;
       this.modelError = processed.closed
         ? `轮廓几何无效，禁止建模：${processed.validation.errors.map((e) => e.message).join(' ')}`
-        : '图形首尾还没接上，点击「连接首尾并拉伸」即可用直线封口。';
+        : this.confirmGapVisible
+          ? '图形首尾还没接上，点击「连接首尾并拉伸」即可用直线封口。'
+          : '图形首尾还没接上，请继续画完闭合图形，或在高级设置中手动闭合轮廓。';
       this.preview3D?.clearMesh();
       this.properties.setModelReport(null, this.modelError);
-      this.properties.setExportEnabled(false);
+      this.setExportButtonsEnabled(false);
       this.statusBar.update({ geometry: processed.closed ? '轮廓无效' : '轮廓未闭合', dimensions: '—', export: '已阻止' });
       byId('hudDimensions').textContent = '—';
       byId('hudStatus').textContent = this.modelError;
@@ -662,7 +775,7 @@ class AirDrawApp {
       });
       this.properties.setGeometryReport(processed, scaled);
       this.properties.setModelReport(validation);
-      this.properties.setExportEnabled(validation.valid);
+      this.setExportButtonsEnabled(validation.valid);
 
       const dims = `${scaled.targetWidthMm.toFixed(1)} × ${scaled.targetHeightMm.toFixed(1)} × ${this.settings.thicknessMm.toFixed(1)} mm`;
       this.statusBar.update({
@@ -680,13 +793,14 @@ class AirDrawApp {
       this.modelError = (err as Error).message;
       this.preview3D?.clearMesh();
       this.properties.setModelReport(null, this.modelError);
-      this.properties.setExportEnabled(false);
+      this.setExportButtonsEnabled(false);
       this.statusBar.update({ geometry: '错误', export: '已阻止' });
       byId('hudStatus').textContent = this.modelError;
     }
   }
 
   private exportStl(): void {
+    if (this.v2.exportStl()) return;
     if (!this.preview3D?.currentMesh || !this.scaled || !this.modelValidation?.valid) {
       this.notifications.show('无法导出 STL', 'error', this.modelError ?? '请先生成有效的闭合三维模型。', 6000);
       return;
@@ -746,7 +860,10 @@ class AirDrawApp {
     const loop = (now: number) => {
       requestAnimationFrame(loop);
       this.cameraManager.tickFps();
-      if (this.cameraManager.isRunning && this.tracker) {
+      const v2Active = this.v2.currentMode === 'spatial' || this.v2.isOrientedSketchActive;
+      if (v2Active) {
+        this.v2.tick(now);
+      } else if (this.cameraManager.isRunning && this.tracker) {
         try {
           const frame = this.tracker.detect(this.video, now, this.settings.handLossGraceMs);
           if (frame.error) {
@@ -774,7 +891,10 @@ class AirDrawApp {
           const mirroredTip = landmarks
             ? this.coordinateMapper.mapNormalized(landmarks[8].x, landmarks[8].y)
             : null;
-          const pinch = this.gestureDetector.update(landmarks, mirroredTip ?? undefined, now);
+          // While capture is off, show live hand preview only — never record strokes.
+          const pinch = this.captureActive
+            ? this.gestureDetector.update(landmarks, mirroredTip ?? undefined, now)
+            : { ...NO_HAND_STATE, handDetected: Boolean(landmarks) };
           this.drawingManager.handleCameraFrame(mirroredTip, pinch, now, frame.stale);
           this.skeletonRenderer.render(landmarks, this.settings.mirrorCamera, this.settings.showSkeleton);
         } catch (err) {
@@ -801,6 +921,18 @@ class AirDrawApp {
       ? (drawing.trackingLost ? '保持中' : (drawing.handDetected ? (drawing.pinchDetected ? '捏合中' : '张开') : '—'))
       : '—';
 
+    const chipCapture = byId('chipCapture');
+    chipCapture.textContent = this.captureActive ? '识别：进行中' : '识别：未开始';
+    chipCapture.classList.toggle('on', this.captureActive);
+
+    const badge = byId('captureBadge');
+    badge.textContent = this.captureActive
+      ? (drawing.pinchDetected ? '识别中 · 正在绘制（松开结束笔画）' : '识别中 · 捏合拇指与食指开始画')
+      : cameraOn
+        ? '手势识别未开始 · 摆好手后点「开始识别」'
+        : '手势识别未开始 · 点「开始识别」自动开启摄像头';
+    badge.classList.toggle('active', this.captureActive);
+
     const chipCam = byId('chipCamera');
     chipCam.textContent = cameraOn ? '摄像头：开启' : '摄像头：关闭';
     chipCam.classList.toggle('on', cameraOn);
@@ -816,7 +948,9 @@ class AirDrawApp {
     byId('livePinch').textContent = pinchText;
     byId('liveDrawing').textContent = drawing.paused
       ? '已暂停'
-      : (drawing.trackingLost ? '保持笔画' : (drawing.pinchDetected ? '绘图中' : '就绪'));
+      : !this.captureActive
+        ? (drawing.pinchDetected ? '鼠标绘图中' : '待开始识别')
+        : (drawing.trackingLost ? '保持笔画' : (drawing.pinchDetected ? '绘图中' : '识别中'));
     byId('liveTip').textContent = drawing.fingertip
       ? `${drawing.fingertip.x.toFixed(2)}, ${drawing.fingertip.y.toFixed(2)}`
       : '—';
@@ -826,6 +960,7 @@ class AirDrawApp {
     byId('liveRecoveries').textContent = `${drawing.lossRecoveryCount} 次`;
 
     this.statusBar.update({
+      tool: this.workspace.getStage() === 'build' ? '拉伸成立体' : '画平面图形',
       camera: cameraOn ? '开启' : '关闭',
       hand: handText,
       fps: this.cameraManager.fpsValue,
@@ -839,6 +974,7 @@ class AirDrawApp {
     this.cameraManager.stop();
     this.tracker?.close();
     this.preview3D?.dispose();
+    this.v2.dispose();
     window.clearTimeout(this.recomputeTimer);
   }
 }

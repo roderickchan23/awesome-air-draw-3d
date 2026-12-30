@@ -5,6 +5,12 @@ import {
   type WasmFileset
 } from '@mediapipe/tasks-vision';
 import { MODEL_ASSET_PATH, WASM_BASE_PATH } from '../utils/Constants';
+import {
+  isHandRole,
+  type BimanualFrame,
+  type DetectedHand,
+  type HandRole
+} from './BimanualTypes';
 
 export type DelegatePreference = 'GPU' | 'CPU';
 
@@ -13,6 +19,7 @@ export interface HandTrackerInfo {
   modelPath: string;
   wasmPath: string;
   minConfidence: number;
+  numHands: number;
 }
 
 export interface TrackingFrame {
@@ -28,13 +35,15 @@ export interface TrackingFrame {
 const EMPTY_FRAME: TrackingFrame = { landmarks: null, stale: false, heldMs: 0, error: false };
 
 /**
- * MediaPipe HandLandmarker wrapper with short-term detection hold.
- * A single dropped detection frame must not break an in-progress air stroke.
+ * MediaPipe HandLandmarker wrapper (numHands = 2) with per-hand short-term
+ * detection hold. A single dropped detection frame must not break a stroke.
+ * Uses one single HandLandmarker instance for both hands.
  */
 export class HandTracker {
   private lastTimestamp = -1;
   private lastLandmarks: NormalizedLandmark[] | null = null;
   private lastValidTime = -Infinity;
+  private readonly lastByRole = new Map<HandRole, { hand: DetectedHand; time: number }>();
 
   private constructor(
     private readonly landmarker: HandLandmarker,
@@ -43,7 +52,8 @@ export class HandTracker {
 
   static async create(
     preference: DelegatePreference = 'GPU',
-    minConfidence = 0.35
+    minConfidence = 0.35,
+    numHands = 2
   ): Promise<HandTracker> {
     if (!navigator.mediaDevices) {
       throw new Error('需要浏览器环境才能加载 HandLandmarker。');
@@ -63,7 +73,7 @@ export class HandTracker {
     const buildOptions = (delegate: 'GPU' | 'CPU') => ({
       baseOptions: { modelAssetPath: modelPath, delegate },
       runningMode: 'VIDEO' as const,
-      numHands: 1,
+      numHands: Math.min(2, Math.max(1, Math.round(numHands))),
       minHandDetectionConfidence: confidence,
       minHandPresenceConfidence: confidence,
       minTrackingConfidence: confidence
@@ -78,7 +88,8 @@ export class HandTracker {
           delegate,
           modelPath,
           wasmPath,
-          minConfidence: confidence
+          minConfidence: confidence,
+          numHands: buildOptions(delegate).numHands
         });
       } catch (err) {
         lastError = err;
@@ -90,44 +101,73 @@ export class HandTracker {
     );
   }
 
-  private heldFrame(now: number, holdMs: number, error = false): TrackingFrame {
-    if (this.lastLandmarks && holdMs > 0 && now - this.lastValidTime <= holdMs) {
-      return {
-        landmarks: this.lastLandmarks,
-        stale: true,
-        heldMs: Math.max(0, now - this.lastValidTime),
-        error
-      };
+  private heldHands(timestamp: number, holdMs: number, error = false): BimanualFrame {
+    const hands: DetectedHand[] = [];
+    let maxHeld = 0;
+    for (const [role, entry] of this.lastByRole) {
+      const age = timestamp - entry.time;
+      if (holdMs > 0 && age <= holdMs) {
+        hands.push({ ...entry.hand, timestamp });
+        maxHeld = Math.max(maxHeld, age);
+      } else {
+        this.lastByRole.delete(role);
+      }
     }
-    this.lastLandmarks = null;
-    return { ...EMPTY_FRAME, error };
+    return { hands, stale: hands.length > 0, heldMs: maxHeld, error, timestamp };
   }
 
-  /**
-   * Returns 21 normalized landmarks for hand #0, plus a stale flag when the
-   * result is held across a brief detection drop (up to `holdMs`).
-   */
-  detect(video: HTMLVideoElement, timestampMs: number, holdMs = 350): TrackingFrame {
+  /** Detects up to two hands per video frame, returning handedness, normalized and world landmarks. */
+  detectBimanual(video: HTMLVideoElement, timestampMs: number, holdMs = 350): BimanualFrame {
     const timestamp = Math.max(timestampMs, this.lastTimestamp + 1);
     this.lastTimestamp = timestamp;
     if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-      return this.heldFrame(timestamp, holdMs);
+      return this.heldHands(timestamp, holdMs);
     }
 
     let result;
     try {
       result = this.landmarker.detectForVideo(video, timestamp);
     } catch {
-      // GPU delegate can throw transiently; keep the stroke alive via stale hold.
-      return this.heldFrame(timestamp, holdMs, true);
+      return this.heldHands(timestamp, holdMs, true);
     }
-    const hand = result.landmarks?.[0];
-    if (hand && hand.length === 21) {
-      this.lastLandmarks = hand;
-      this.lastValidTime = timestamp;
-      return { landmarks: hand, stale: false, heldMs: 0, error: false };
+
+    const landmarks = result.landmarks ?? [];
+    const world = result.worldLandmarks ?? [];
+    const handedness = result.handedness ?? result.handednesses ?? [];
+    const hands: DetectedHand[] = [];
+    for (let i = 0; i < landmarks.length; i++) {
+      const lm = landmarks[i];
+      if (!lm || lm.length !== 21) continue;
+      const cat = handedness[i]?.[0];
+      const role: HandRole = isHandRole(cat?.categoryName) ? cat.categoryName : 'Right';
+      const hand: DetectedHand = {
+        landmarks: lm,
+        worldLandmarks: world[i]?.length === 21 ? world[i] : null,
+        handedness: role,
+        handednessConfidence: Number.isFinite(cat?.score) ? cat.score : 0,
+        timestamp
+      };
+      hands.push(hand);
+      this.lastByRole.set(role, { hand, time: timestamp });
     }
-    return this.heldFrame(timestamp, holdMs);
+
+    if (hands.length === 0) return this.heldHands(timestamp, holdMs);
+    this.lastLandmarks = hands[0].landmarks;
+    this.lastValidTime = timestamp;
+    return { hands, stale: false, heldMs: 0, error: false, timestamp };
+  }
+
+  /** Backward-compatible single-hand view of the first detected hand. */
+  detect(video: HTMLVideoElement, timestampMs: number, holdMs = 350): TrackingFrame {
+    const frame = this.detectBimanual(video, timestampMs, holdMs);
+    if (frame.hands.length > 0) {
+      return { landmarks: frame.hands[0].landmarks, stale: frame.stale, heldMs: frame.heldMs, error: frame.error };
+    }
+    if (frame.stale && this.lastLandmarks && frame.heldMs > 0 && timestampMs - this.lastValidTime <= holdMs) {
+      return { landmarks: this.lastLandmarks, stale: true, heldMs: frame.heldMs, error: frame.error };
+    }
+    this.lastLandmarks = null;
+    return { ...EMPTY_FRAME, error: frame.error };
   }
 
   close(): void {
@@ -135,5 +175,6 @@ export class HandTracker {
     this.lastTimestamp = -1;
     this.lastLandmarks = null;
     this.lastValidTime = -Infinity;
+    this.lastByRole.clear();
   }
 }

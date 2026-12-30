@@ -1,5 +1,4 @@
 export type ToolId =
-  | 'camera'
   | 'draw'
   | 'extrude'
   | 'close'
@@ -7,11 +6,13 @@ export type ToolId =
   | 'redo'
   | 'clear';
 
+/** Only 'draw' and 'extrude' are modes; the rest are one-shot commands. */
+const MODE_TOOLS: ReadonlySet<ToolId> = new Set(['draw', 'extrude']);
+
 const TOOLS: Array<{ id: ToolId; label: string; hint: string; glyph: string }> = [
-  { id: 'camera', label: '摄像头', hint: '开启 / 关闭摄像头', glyph: '相' },
-  { id: 'draw', label: '画平面', hint: '回到平面绘图区', glyph: '绘' },
+  { id: 'draw', label: '画平面', hint: '回到平面绘图区（打开摄像头与手势识别在右侧）', glyph: '绘' },
   { id: 'extrude', label: '拉伸', hint: '把画好的平面图形拉伸成 3D 实体', glyph: '立' },
-  { id: 'close', label: '闭合', hint: '手动闭合当前轮廓首尾', glyph: '闭' },
+  { id: 'close', label: '闭合', hint: '一次性把当前轮廓首尾连起来', glyph: '闭' },
   { id: 'undo', label: '撤销', hint: '撤销上一笔画', glyph: '撤' },
   { id: 'redo', label: '重做', hint: '重做已撤销笔画', glyph: '重' },
   { id: 'clear', label: '清空', hint: '清空所有笔画', glyph: '清' }
@@ -44,6 +45,10 @@ export class Toolbar {
 
   getActive(): ToolId {
     return this.activeTool;
+  }
+
+  isMode(tool: ToolId): boolean {
+    return MODE_TOOLS.has(tool);
   }
 
   setEnabled(tool: ToolId, enabled: boolean): void {

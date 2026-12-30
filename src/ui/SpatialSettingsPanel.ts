@@ -1,0 +1,121 @@
+import type { DepthCalibration } from '../spatial/SpatialDepthEstimator';
+
+export interface SpatialSettings {
+  workspaceWidthMm: number;
+  workspaceHeightMm: number;
+  workspaceDepthMm: number;
+  nearBoundaryMm: number;
+  farBoundaryMm: number;
+  depthSensitivity: number;
+  tubeDiameterMm: number;
+  smoothingLevel: number;
+  radialSegments: number;
+  showOriginalStroke: boolean;
+  showSmoothedStroke: boolean;
+}
+
+export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
+  workspaceWidthMm: 300,
+  workspaceHeightMm: 200,
+  workspaceDepthMm: 200,
+  nearBoundaryMm: 10,
+  farBoundaryMm: 200,
+  depthSensitivity: 1,
+  tubeDiameterMm: 2.0,
+  smoothingLevel: 35,
+  radialSegments: 8,
+  showOriginalStroke: true,
+  showSmoothedStroke: true
+};
+
+export type SpatialSettingsAction =
+  | 'calibrateReference'
+  | 'calibrateNear'
+  | 'resetCalibration'
+  | 'recenter';
+
+export interface SpatialSettingsCallbacks {
+  onSettingChange: <K extends keyof SpatialSettings>(key: K, value: SpatialSettings[K]) => void;
+  onAction: (action: SpatialSettingsAction) => void;
+}
+
+const TEMPLATE = `
+<h2>空间设置</h2>
+<h3>3D 工作空间 (mm)</h3>
+<label class="field"><span>宽度 Width</span><input type="number" step="10" min="50" max="1000" data-s="workspaceWidthMm" /></label>
+<label class="field"><span>高度 Height</span><input type="number" step="10" min="50" max="1000" data-s="workspaceHeightMm" /></label>
+<label class="field"><span>深度 Depth</span><input type="number" step="10" min="50" max="1000" data-s="workspaceDepthMm" /></label>
+<label class="field"><span>深度灵敏度</span><input type="number" step="0.1" min="0.25" max="3" data-s="depthSensitivity" /></label>
+<label class="field"><span>近边界 (mm)</span><input type="number" step="5" min="0" max="100" data-s="nearBoundaryMm" /></label>
+<label class="field"><span>远边界 (mm)</span><input type="number" step="10" min="50" max="600" data-s="farBoundaryMm" /></label>
+<div class="prop-divider"></div>
+<h3>空间曲线实体</h3>
+<label class="field"><span>管状直径 (mm)</span><input type="number" step="0.2" min="0.5" max="20" data-s="tubeDiameterMm" /></label>
+<label class="field"><span>圆周分段</span><input type="number" step="1" min="4" max="24" data-s="radialSegments" /></label>
+<label class="field"><span>平滑强度 <b id="spSmoothLabel">35%</b></span><input type="range" min="0" max="100" step="1" data-s="smoothingLevel" /></label>
+<label class="check"><input type="checkbox" data-s="showOriginalStroke" /> <span>显示原始空间轨迹</span></label>
+<label class="check"><input type="checkbox" data-s="showSmoothedStroke" /> <span>显示平滑后轨迹</span></label>
+<p class="plain-hint">输出为「空间曲线实体 Spatial Curve Model」，具有真实管状直径与封闭端盖；不同于二维拉伸实体。</p>
+<div class="prop-divider"></div>
+<h3>单目深度校准（估算，非真实测距）</h3>
+<p class="plain-hint">STEP 1：手掌放在参考距离；STEP 2：点「记录参考」；STEP 3：手靠近摄像头；STEP 4：点「记录近距」。</p>
+<div class="prop-row prop-btn-row">
+  <button class="btn" data-sa="calibrateReference" id="btnCalRef">记录参考</button>
+  <button class="btn" data-sa="calibrateNear" id="btnCalNear">记录近距</button>
+</div>
+<div class="prop-row prop-btn-row">
+  <button class="btn btn-subtle" data-sa="resetCalibration">重置标定</button>
+  <button class="btn" data-sa="recenter">坐标系归中</button>
+</div>
+<div class="report-box" id="calibrationReport">未标定</div>
+`;
+
+export class SpatialSettingsPanel {
+  private report: HTMLElement;
+
+  constructor(root: HTMLElement, private readonly callbacks: SpatialSettingsCallbacks) {
+    root.innerHTML = TEMPLATE;
+    this.report = root.querySelector<HTMLElement>('#calibrationReport')!;
+    root.querySelectorAll<HTMLInputElement>('[data-s]').forEach((el) => {
+      const key = el.dataset.s as keyof SpatialSettings;
+      const handler = () => {
+        const value = el.type === 'checkbox'
+          ? el.checked
+          : Number(el.value);
+        if (typeof value === 'number' && !Number.isFinite(value)) return;
+        (this.callbacks.onSettingChange as (k: string, v: unknown) => void)(key, value);
+      };
+      el.addEventListener(el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input', handler);
+    });
+    root.querySelectorAll<HTMLButtonElement>('[data-sa]').forEach((btn) => {
+      btn.addEventListener('click', () => this.callbacks.onAction(btn.dataset.sa as SpatialSettingsAction));
+    });
+  }
+
+  sync(settings: SpatialSettings): void {
+    this.rootInputs().forEach((el) => {
+      const key = el.dataset.s as keyof SpatialSettings;
+      const value = settings[key];
+      if (el.type === 'checkbox') el.checked = Boolean(value);
+      else el.value = String(value);
+    });
+    const label = this.report.parentElement?.querySelector('#spSmoothLabel');
+    if (label) label.textContent = `${settings.smoothingLevel}%`;
+  }
+
+  setCalibration(state: DepthCalibration, currentWidth?: number): void {
+    const lines = [
+      `状态：${state.calibrated ? '已标定（两点拟合）' : state.referenceWidth > 0 ? '仅参考距离' : '未标定（使用默认）'}`,
+      `参考手掌宽度：${state.referenceWidth > 0 ? state.referenceWidth.toFixed(4) : '—'} @ ${state.referenceDepthMm.toFixed(0)} mm`,
+      `近距手掌宽度：${state.nearWidth > 0 ? state.nearWidth.toFixed(4) : '—'} @ ${state.nearDepthMm.toFixed(0)} mm`,
+      `当前手掌宽度：${currentWidth !== undefined ? currentWidth.toFixed(4) : '—'}`,
+      '注意：Z 为基于手掌投影尺度的相对估算，非传感器绝对距离。'
+    ];
+    this.report.className = `report-box ${state.calibrated ? 'report-ok' : ''}`;
+    this.report.textContent = lines.join('\n');
+  }
+
+  private rootInputs(): NodeListOf<HTMLInputElement> {
+    return this.report.parentElement!.querySelectorAll<HTMLInputElement>('[data-s]');
+  }
+}

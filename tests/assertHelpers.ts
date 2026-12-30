@@ -25,6 +25,12 @@ export function expect(actual: unknown) {
     toBeLessThan(expected: number): void {
       assert.ok(Number(actual) < expected, `Expected ${actual} < ${expected}`);
     },
+    toBeLessThanOrEqual(expected: number): void {
+      assert.ok(Number(actual) <= expected, `Expected ${actual} <= ${expected}`);
+    },
+    toBeGreaterThanOrEqual(expected: number): void {
+      assert.ok(Number(actual) >= expected, `Expected ${actual} >= ${expected}`);
+    },
     toHaveLength(expected: number): void {
       assert.strictEqual((actual as { length: number }).length, expected);
     },
