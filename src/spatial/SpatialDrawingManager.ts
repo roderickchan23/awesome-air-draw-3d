@@ -18,6 +18,11 @@ export interface SpatialDrawingStatus {
   depthMm: number | null;
   currentPointCount: number;
   strokeFinished: SpatialStroke | null;
+  /**
+   * 相机射线与绘图平面几乎平行、本帧无法求交（V2.4 新增）。
+   * 为 true 时本帧不采样，但笔画保持打开（不打断）。
+   */
+  intersectionInvalid?: boolean;
 }
 
 export interface SpatialDrawingUpdateOptions {
@@ -32,6 +37,16 @@ export interface SpatialDrawingUpdateOptions {
    * 深度抖动不会通过透视把笔迹横向/纵向拉歪。
    */
   unprojectAtDepth?: (screen: { x: number; y: number }, worldZ: number) => THREE.Vector3 | null;
+  /**
+   * 屏幕点 + 坐标系局部深度 → **世界空间**绘图点（V2.4 双手耦合）。
+   *
+   * 与 unprojectAtDepth 的区别：
+   *  - 结果已是世界坐标（内部不再做 frame.toWorld）；
+   *  - 绘图平面附着在当前坐标系上（随左手旋转而移动），因此右手静止、坐标系转动时
+   *    笔尖仍会在世界中移动并产生采样（Mode B）。
+   * 返回 null 表示射线与平面几乎平行：本帧不采样，笔画保持打开。
+   */
+  unprojectOnFramePlane?: (screen: { x: number; y: number }, depthLocalMm: number) => THREE.Vector3 | null;
 }
 
 /**
@@ -142,9 +157,30 @@ export class SpatialDrawingManager {
 
     let depthMm = mapped.depthMm;
     let world = mapped.world;
-    const screenAligned = Boolean(options.screenTip && options.unprojectAtDepth);
+    const framePlane = Boolean(options.screenTip && options.unprojectOnFramePlane);
+    const screenAligned = !framePlane && Boolean(options.screenTip && options.unprojectAtDepth);
+    let intersectionInvalid = false;
 
-    if (screenAligned) {
+    if (framePlane) {
+      // V2.4 双手耦合路径：平滑后的屏幕笔尖 + 平滑后的深度 → 与「附着在坐标系上的深度平面」求交。
+      // 结果已是世界坐标；坐标系转动（左手）会移动该平面 → 右手静止时笔尖仍在世界中移动。
+      const screen = this.screenFilter.filter(options.screenTip!.x, options.screenTip!.y, tSec);
+      depthMm = Math.max(
+        this.config.nearBoundaryMm,
+        Math.min(this.config.farBoundaryMm, this.depthFilter.filter(mapped.depthMm, tSec))
+      );
+      const depthLocal = depthMm - this.config.depthMm / 2;
+      const p = options.unprojectOnFramePlane!(screen, depthLocal);
+      this.tipScreen = screen;
+      // 合理性保护：射线几乎平行或交点远离工作区（坐标系接近侧立）时，本帧视为无效，
+      // 不采样、不断笔、不产生极端坐标。
+      if (p && Number.isFinite(p.x + p.y + p.z) && p.length() <= MAX_WORLD_POINT_RADIUS_MM) {
+        world = p;
+      } else {
+        intersectionInvalid = true;
+      }
+      this.outOfBounds = depthMm <= this.config.nearBoundaryMm + 0.01 || depthMm >= this.config.farBoundaryMm - 0.01;
+    } else if (screenAligned) {
       // 屏幕对齐路径：平滑后的屏幕笔尖 + 平滑后的深度 → 相机射线反投影。
       // 结果在屏幕上的投影严格等于笔尖像素，深度变化只改变 3D 位置不改变 2D 落点。
       const screen = this.screenFilter.filter(options.screenTip!.x, options.screenTip!.y, tSec);
@@ -165,11 +201,15 @@ export class SpatialDrawingManager {
     }
 
     this.depthMm = depthMm;
-    this.tipWorld = world;
+    this.tipWorld = intersectionInvalid ? null : world;
 
     if (right.pinch.pinching) {
       this.drawing = true;
-      const filtered = screenAligned
+      if (intersectionInvalid) {
+        // 本帧无法求交：保持笔画打开、不采样、不重置 lastWorld（恢复后继续同一笔）
+        return this.status(finished, true);
+      }
+      const filtered = framePlane || screenAligned
         ? world.clone()
         : this.filter.filter(world, tSec);
       if (this.lastWorld) {
@@ -187,7 +227,7 @@ export class SpatialDrawingManager {
       finished = this.finishStroke();
     }
 
-    return this.status(finished);
+    return this.status(finished, intersectionInvalid);
   }
 
   private clearTip(): void {
@@ -197,7 +237,7 @@ export class SpatialDrawingManager {
     this.outOfBounds = false;
   }
 
-  private status(finished: SpatialStroke | null): SpatialDrawingStatus {
+  private status(finished: SpatialStroke | null, intersectionInvalid = false): SpatialDrawingStatus {
     return {
       drawing: this.drawing,
       outOfBounds: this.outOfBounds,
@@ -205,9 +245,17 @@ export class SpatialDrawingManager {
       tipScreen: this.tipScreen ? { x: this.tipScreen.x, y: this.tipScreen.y } : null,
       depthMm: this.depthMm,
       currentPointCount: this.strokes.current?.points.length ?? 0,
-      strokeFinished: finished
+      strokeFinished: finished,
+      intersectionInvalid
     };
   }
 }
 
 export { DEFAULT_SPATIAL_WORKSPACE };
+
+/**
+ * 双手耦合路径下允许的最大世界点半径（mm）。
+ * 工作区对角线约 400mm；坐标系接近侧立时射线与平面夹角极小、交点会跑到很远，
+ * 超过该半径一律视为「本帧无效」（不采样），避免极端坐标与断线。
+ */
+const MAX_WORLD_POINT_RADIUS_MM = 4000;

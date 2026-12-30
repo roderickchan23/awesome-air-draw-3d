@@ -2,6 +2,18 @@
 
 本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
 
+## V2.4 — 双手耦合空间绘制（Dual-Hand Coupled Spatial Drawing）
+
+- **3D 绘制的深度平面改为附着在坐标系上**（`src/spatial/FrameDepthPlane.ts` 新增）：
+  - 旧：屏幕笔尖 → 相机射线 → 全局 `z = 常数` 平面 → 世界点（坐标系旋转不影响笔尖，Mode B 不成立）。
+  - 新：`planeOrigin = T + R·(0,0,depthLocal)`、`planeNormal = R·(0,0,1)`，射线与该运动平面求交 → 世界点同时依赖右手屏幕位置、估计深度与坐标系姿态。
+  - 单位坐标系时与旧实现逐位一致（向后兼容）；光标重投影误差 < 1e-3 px。
+- **采样由世界空间位移触发**（1.2mm 阈值）：右手动 / 坐标系动 / 两者同时动都产生采样；两者都静止不产生采样。
+- **稳定性**：`FramePlaneFollower` 限制绘图平面每帧最大跟随角（18°），避免抓轴瞬间/快速转动造成笔尖跳变或断笔；射线近平行或交点超出 4000mm 视为「本帧无效」——不采样、不断笔、无极端坐标；`SpatialDrawingManager` 新增 `intersectionInvalid` 状态与 `unprojectOnFramePlane` 选项。
+- **变换一致性**：活动笔画为世界坐标且**不再被坐标系旋转**；拖动期间完成的笔画记录完成时刻的累计旋转，提交时只接受 `R_total · R_atCreation⁻¹`；`SpatialStrokeDocument.rotateAll(rotation, label, perIdRotation?)` 支持逐笔画旋转（撤销按各自逆旋转还原）。
+- **测试**：新增 `tests/DualHandCoupledDrawing.test.ts`（17 项）；`npm test` 147 → **164 / 164 PASS**（36 suites）。旧模型对照脚本 `output/v24-check/old_model_probe.ts` 证明旧实现 Mode B 采样点数 1 → 1。
+- 报告：`V2.4-双手耦合空间绘制.md`；独立验证见 `V2.4-独立验证报告.md`。
+
 ## V2.3.4 — 深度标定指数修正 + 抓轴跟踪中断处理
 
 - **深度标定幂指数取反修复**（`src/spatial/SpatialDepthEstimator.ts`）

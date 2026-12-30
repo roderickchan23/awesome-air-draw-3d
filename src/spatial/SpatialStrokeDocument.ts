@@ -305,26 +305,42 @@ export class SpatialStrokeDocument {
   /**
    * 世界空间绕原点整体旋转所有笔画（左乘 transform：position 旋转、quaternion 前乘）。
    * 用于「坐标系旋转 → 已有笔画跟着坐标系一起走」。入撤销栈（单条命令）。
+   *
+   * V2.4：`perIdRotation` 允许为个别笔画指定**不同的**旋转（例如在一次抓轴拖动过程中
+   * 才完成的笔画，只应接受「它完成之后」的那部分旋转，否则会被重复变换）。
+   * 未出现在该表中的笔画使用 `rotation`。撤销时各自按自己的逆旋转还原。
+   *
    * @returns 是否存在可旋转的笔画
    */
-  rotateAll(rotation: THREE.Quaternion, label = 'rotate coordinate frame'): boolean {
+  rotateAll(
+    rotation: THREE.Quaternion,
+    label = 'rotate coordinate frame',
+    perIdRotation?: ReadonlyMap<string, THREE.Quaternion>,
+  ): boolean {
     const ids = this.order.slice();
     if (ids.length === 0) return false;
     const fwd = rotation.clone().normalize();
-    const inv = fwd.clone().invert();
-    const apply = (r: THREE.Quaternion): void => {
+    // 每条笔画实际使用的旋转（未指定者用整体旋转）
+    const used = new Map<string, THREE.Quaternion>();
+    for (const id of ids) {
+      const custom = perIdRotation?.get(id);
+      used.set(id, custom ? custom.clone().normalize() : fwd.clone());
+    }
+    const apply = (sign: 1 | -1): void => {
       for (const id of ids) {
         const rec = this.records.get(id);
         if (!rec) continue;
-        rec.transform.position.applyQuaternion(r);
-        rec.transform.quaternion.premultiply(r).normalize();
+        const r = used.get(id)!;
+        const q = sign === 1 ? r : r.clone().invert();
+        rec.transform.position.applyQuaternion(q);
+        rec.transform.quaternion.premultiply(q).normalize();
       }
     };
-    apply(fwd);
+    apply(1);
     this.pushCommand({
       label,
-      undo: () => apply(inv),
-      redo: () => apply(fwd)
+      undo: () => apply(-1),
+      redo: () => apply(1)
     });
     return true;
   }

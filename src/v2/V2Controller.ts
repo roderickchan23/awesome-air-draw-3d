@@ -27,6 +27,7 @@ import { ObjectPropertiesPanel, type ObjectPropertyAction } from '../ui/ObjectPr
 import { SpatialStrokeDocument, type StrokeRecord } from '../spatial/SpatialStrokeDocument';
 import { SpatialStrokeSelection } from '../spatial/SpatialStrokeSelection';
 import { SpatialStrokeEditor } from '../spatial/SpatialStrokeEditor';
+import { FramePlaneFollower, drawPointOnFramePlane } from '../spatial/FrameDepthPlane';
 import { smoothSpatialStroke } from '../spatial/SpatialSmoothing';
 import { downloadStl, generateStlFilename, type StlGroupExportResult } from '../export/STLExporterManager';
 import type { AppSettings, Point2D } from '../utils/Constants';
@@ -112,6 +113,17 @@ export class V2Controller {
   private readonly frameDragDelta = new THREE.Quaternion();
   /** 自由 3D 绘图使用的“屏幕对齐”恒等坐标系（世界 = 相机平面坐标，保证笔画对齐指尖）。 */
   private readonly screenAlignedFrame = new CoordinateFrame();
+  /**
+   * V2.4 双手耦合：绘图平面姿态跟随器。
+   * 3D 自由绘制的深度平面附着在当前坐标系上（随左手旋转），这里限制每帧最大跟随角速度，
+   * 避免抓轴瞬间 / 快速转动造成笔尖世界坐标跳变或断笔。
+   */
+  private readonly planeFollower = new FramePlaneFollower(18);
+  /**
+   * V2.4：一次抓轴拖动期间才完成的笔画，记录「完成时刻已累计的旋转」。
+   * 提交（松手）时这些笔画只接受「完成之后」的那部分旋转，避免重复变换。
+   */
+  private readonly dragCreatedRotations = new Map<string, THREE.Quaternion>();
   private activeTool: SpatialToolbarTool = 'draw';
   private drawConstraint: 'free' | 'plane' = 'free';
   private planeLocked = false;
@@ -262,6 +274,8 @@ export class V2Controller {
     this.captureActive = false;
     this.axisGrab.reset();
     this.frameDragDelta.identity();
+    this.dragCreatedRotations.clear();
+    this.planeFollower.reset();
     this.planeTipScreen = null;
     this.planeTipFilter.reset();
     this.overlay?.setAxisHighlight(null, false);
@@ -783,6 +797,11 @@ export class V2Controller {
       creationTimestamp: Date.now()
     };
     this.strokeDoc.add(record);
+    // V2.4：若这条笔画是在一次抓轴拖动过程中完成的，记录此刻已累计的旋转；
+    // 提交（松手）时它只接受「完成之后」的那部分旋转，避免与采样时已烘焙的坐标系运动重复。
+    if (this.axisGrab.grabbedAxis !== null || 1 - Math.abs(this.frameDragDelta.w) > 1e-9) {
+      this.dragCreatedRotations.set(record.id, this.frameDragDelta.clone());
+    }
     this.afterDocChange(record.id);
     return record;
   }
@@ -1120,6 +1139,8 @@ export class V2Controller {
     if (1 - Math.abs(this.frameDragDelta.w) > 1e-9) this.commitFrameRotation();
     this.axisGrab.reset();
     this.frameDragDelta.identity();
+    this.dragCreatedRotations.clear();
+    this.planeFollower.reset();
     this.toolbar.setCaptureState(false);
     this.overlay?.setPreviewLine(null);
     this.overlay?.setCursor(null);
@@ -1307,9 +1328,16 @@ export class V2Controller {
   private commitFrameRotation(): void {
     const R = this.frameDragDelta.clone();
     this.frameDragDelta.identity();
+    const created = new Map(this.dragCreatedRotations);
+    this.dragCreatedRotations.clear();
     const angle = 2 * Math.acos(Math.min(1, Math.abs(R.w)));
     if (angle < 1e-5) return;
-    this.strokeDoc.rotateAll(R, 'rotate coordinate frame');
+    // V2.4：拖动期间才完成的笔画只接受「完成之后」的旋转 = R_total · R_atCreation⁻¹
+    const perId = new Map<string, THREE.Quaternion>();
+    for (const [id, atCreation] of created) {
+      perId.set(id, R.clone().multiply(atCreation.clone().invert()).normalize());
+    }
+    this.strokeDoc.rotateAll(R, 'rotate coordinate frame', perId);
     this.afterDocChange();
     // 2D 平面轮廓实体也跟着坐标系转：按新平面朝向重建实体
     if (this.orientedContours.length > 0 || this.strokeModels.has('plane-auto')) {
@@ -1400,13 +1428,27 @@ export class V2Controller {
 
         if (this.activeTool === 'draw') {
           if (this.drawConstraint === 'free') {
-            // 自由 3D 笔画：笔尖 = 拇指+食指中点；先平滑屏幕位置与深度，再用相机射线反投影。
-            // 这样笔迹在屏幕上贴住指尖（深度抖动不再造成透视拉歪），且白点始终跟着手走。
+            // 自由 3D 笔画（V2.4 双手耦合）：笔尖 = 拇指+食指中点；
+            // 屏幕位置与深度各自平滑后，相机射线与「附着在当前坐标系上的深度平面」求交。
+            //  → 右手动 → 笔尖动；左手转动坐标系 → 平面移动 → 笔尖同样在世界中移动（Mode B）；
+            //  → 两者同时动 → 轨迹同时包含两种变换（Mode C）；
+            //  → 世界点投影回屏幕严格等于笔尖像素（光标始终贴住指尖）。
             const tipNorm = right.detected ? pinchTip(right.landmarks) : null;
             const tipScreen = tipNorm && overlay ? overlay.landmarkToScreen(tipNorm.x, tipNorm.y) : null;
+            const framePose = this.planeFollower.follow({
+              quaternion: this.spatialController.frame.quaternion,
+              origin: this.spatialController.frame.origin
+            });
             const drawStatus = this.spatialDrawing.update(right, this.screenAlignedFrame, now, {
               screenTip: tipScreen,
-              unprojectAtDepth: overlay ? (s, z) => overlay.unprojectScreenAtZ(s.x, s.y, z) : undefined
+              unprojectOnFramePlane: overlay
+                ? (s, depthLocal) => drawPointOnFramePlane(s, framePose, depthLocal, (p) => {
+                    const ray = overlay.rayFromScreen(p.x, p.y).ray;
+                    return { origin: ray.origin.clone(), direction: ray.direction.clone() };
+                  }, { maxDistance: 4000 })
+                : undefined,
+              // 坐标系转动会带动笔尖，采样阈值保持不变；跳变上限放宽到 120mm 避免快速转动误判断笔
+              maxJumpMm: 120
             });
             // 画笔白点由 2D 叠加层按屏幕坐标绘制（始终在最上层、贴住双指交汇处）
             overlay?.setCursor(null);
