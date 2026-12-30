@@ -1267,6 +1267,10 @@ export class V2Controller {
       index,
       origin,
       endpoints,
+      // 左手关键点暂时丢失（仍在 350ms 宽限期内）时：保留已抓住的轴并冻结旋转，
+      // 而不是像以前那样一丢帧就释放（V2.3.4）。
+      trackingAvailable: left.detected,
+      trackingLostForMs: left.detected ? 0 : left.heldMs,
       timeSec: nowMs / 1000
     });
     if (res.delta) this.applyFrameRotationDelta(res.delta);

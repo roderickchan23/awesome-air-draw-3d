@@ -10,6 +10,12 @@ export interface HandRuntimeState {
   role: HandRole;
   tracking: TrackingState;
   detected: boolean;
+  /**
+   * True while the hand is temporarily lost but still inside the grace window
+   * (tracking === 'held'). Consumers such as the axis-grab controller use this
+   * to freeze interactions instead of dropping them immediately (V2.3.4).
+   */
+  trackingLost?: boolean;
   heldMs: number;
   pinch: PinchState;
   /** Filtered normalized display coordinates (mirrored if display mirror enabled). */
@@ -71,6 +77,7 @@ export class HandStateManager {
         role: this.role,
         tracking: this.tracking,
         detected: false,
+        trackingLost: withinGrace,
         heldMs,
         pinch: withinGrace ? pinch : { ...NO_HAND_STATE, justReleased: pinch.justReleased, heldMs },
         tip: withinGrace ? this.lastTip : null,
@@ -92,6 +99,7 @@ export class HandStateManager {
       role: this.role,
       tracking: 'detected',
       detected: true,
+      trackingLost: false,
       heldMs: 0,
       pinch,
       tip,

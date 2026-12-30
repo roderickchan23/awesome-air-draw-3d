@@ -90,12 +90,42 @@ export class SpatialDepthEstimator {
     this.resetFilter();
   }
 
+  /**
+   * 拟合幂指数 p（V2.3.4 修正）。
+   *
+   * 标定模型：  d = d_ref · (w_ref / w)^p
+   * 两个标定点必须同时成立：
+   *   (w_ref, d_ref) → d_ref · 1^p = d_ref                ✔ 恒成立
+   *   (w_near, d_near) → d_ref · (w_ref/w_near)^p = d_near
+   * 因此  p = ln(d_near/d_ref) / ln(w_ref/w_near)
+   *
+   * 注意：w_near > w_ref（手更近 → 投影更宽），d_near < d_ref，
+   * 两个对数同时为负 → p > 0。
+   *
+   * V2.3.3 及之前的实现把 p 取了倒数（返回 1/p），导致标定曲线在两个标定点
+   * 都无法复现记录深度（参考点会被算成 d_ref^(1/p) 量级的错误值）。
+   */
   private fittedSensitivity(): number {
-    if (!this.calibration.calibrated) return 1;
-    const ratio = this.calibration.referenceWidth / this.calibration.nearWidth;
-    const depthRatio = this.calibration.nearDepthMm / this.calibration.referenceDepthMm;
-    const exponent = Math.log(depthRatio) / Math.log(ratio);
-    return Number.isFinite(exponent) ? clamp(1 / exponent, 0.25, 3) : 1;
+    const cal = this.calibration;
+    if (!cal.calibrated) return 1;
+    const widthRatio = cal.referenceWidth / cal.nearWidth;
+    const depthRatio = cal.nearDepthMm / cal.referenceDepthMm;
+    if (!Number.isFinite(widthRatio) || !Number.isFinite(depthRatio)) return 1;
+    // 物理前提：手更近 → 投影更宽（w_near > w_ref → w_ref/w_near < 1）且深度更浅
+    //（d_near < d_ref → d_near/d_ref < 1）；两个对数同为负 → p > 0。
+    if (widthRatio <= 0 || widthRatio >= 1) return 1;
+    if (depthRatio <= 0 || depthRatio >= 1) return 1;
+    const lnWidth = Math.log(widthRatio);
+    if (Math.abs(lnWidth) < 1e-6) return 1; // 两个标定宽度几乎相同 → 无有效信息
+    const exponent = Math.log(depthRatio) / lnWidth;
+    if (!Number.isFinite(exponent) || exponent <= 0) return 1;
+    // 保留合理区间但不得破坏标定点复现：区间外的极端标定退化为中性幂 1
+    return clamp(exponent, 0.1, 10);
+  }
+
+  /** 当前拟合出的幂指数 p（仅供调试 / 文档与测试查看，不参与对外接口契约）。 */
+  get fittedExponent(): number {
+    return this.fittedSensitivity();
   }
 
   estimate(
@@ -113,7 +143,9 @@ export class SpatialDepthEstimator {
     // otherwise be mistaken for moving farther away.
     const corrected = Math.max(1e-5, palmWidth * clamp(facingFactor, 0.25, 1));
     const reference = this.calibration.referenceWidth > 0 ? this.calibration.referenceWidth : corrected;
-    const exponent = clamp(this.fittedSensitivity() * opt.depthSensitivity, 0.2, 4);
+    // depthSensitivity 是用户的“深度增益”：默认 1 时指数即为拟合出的 p，
+    // 两个标定点可以精确复现；区间放宽到 [0.05, 20] 以免夹断合法标定。
+    const exponent = clamp(this.fittedSensitivity() * opt.depthSensitivity, 0.05, 20);
     const raw = this.calibration.referenceDepthMm * Math.pow(reference / corrected, exponent);
     const filtered = this.filter.filter(raw, timestampMs / 1000);
     const bounded = this.lastDepth === null

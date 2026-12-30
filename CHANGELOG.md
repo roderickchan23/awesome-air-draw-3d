@@ -1,0 +1,54 @@
+# Changelog
+
+本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
+
+## V2.3.4 — 深度标定指数修正 + 抓轴跟踪中断处理
+
+- **深度标定幂指数取反修复**（`src/spatial/SpatialDepthEstimator.ts`）
+  - `fittedSensitivity()` 原先返回 `1/p`，导致「近点」标定值无法复现（例：120/60mm 标定在近点被算成 87.3mm，偏差 +45%）。
+  - 改为直接返回解析解 `p = ln(d_near/d_ref) / ln(w_ref/w_near)`；指数夹紧区间放宽到 `[0.1, 10]`（`estimate()` 中放宽到 `[0.05, 20]`），避免夹断破坏标定点复现。
+  - 补齐退化输入：非有限值、比值 ≤0 或 ≥1、宽度几乎相同 → 退化为中性幂 1，绝不产生负指数 / NaN / Infinity。
+  - 新增只读属性 `fittedExponent`；标定设置与公开接口保持不变。
+- **抓轴跟踪中断修复**（`src/spatial/AxisGrabController.ts`、`src/camera/HandStateManager.ts`、`src/v2/V2Controller.ts`）
+  - 旧行为：左手关键点丢失一帧即释放已抓住的轴（与手部状态机 350ms 宽限期矛盾）。
+  - 新行为：宽限期内保留抓取与旋转状态、冻结旋转（`delta = null`）；重新捕获时重置拖动参考方向（无跳变）并继续跟手；宽限期到期或恢复时已松手才释放；中断期间忽略不可信的 pinch 状态。
+  - 新增 `AxisGrabInput.trackingAvailable` / `trackingLostForMs`、`AxisGrabConfig.trackingGraceSec`（默认 0.35s）、`AxisGrabController.trackingInterrupted`、`HandRuntimeState.trackingLost`。
+- **测试**：新增 `tests/DepthCalibration.test.ts`（13 项）与 `tests/AxisGrabTrackingInterruption.test.ts`（9 项）；`npm test` 由 125 → **147 / 147 PASS**（30 suites）。
+- 报告：`V2.3.4-深度标定与抓轴跟踪修复.md`。
+
+## V2.3.3 — 2D 叠加层回归修复 + 预览线加粗
+
+- **手部识别线条消失修复**：2D 叠加层每帧被无条件重设 `canvas.width/height`（即使数值不变也会清空画布），`tick` 在 `animate` 之后执行时会把刚画好的骨架清掉。改为仅在像素尺寸变化时赋值（`syncOverlaySize()`）。
+- **骨架与笔尖光标重做**：左手青 / 右手橙，深色描边打底 + 彩色骨架，关节点外圈，腕部 `左手 L` / `右手 R` 标签；笔尖光标加深色描边环、十字准星与白点（捏合放大变绿）。
+- **预览线加粗**：`THREE.Line`（WebGL 恒 1px）→ `Line2` 屏幕空间粗线 5px（`#2fd37a`，不遮挡）。规避 three r188 下 `LineGeometry` 复用时不更新 GPU 实例缓冲的坑（每次换新 geometry）。
+- 新增仅开发模式的 `window.__airDrawDebug` 调试句柄；`README.md` 全面更新。
+
+## V2.3.2 — 立体抓轴 + 锐角保持
+
+- **左手抓轴改为虚拟球模型**：以原点屏幕投影为球心、半径 `R = max(捏合点到原点距离, 45px)`，捏合点映射到球面 `normalize(2R·dx, −2R·dy, R² − r²)`；Y/Z 轴可真正扳离屏幕平面（单帧限速 35°、死区 0.15°、抓取帧不跳变）。
+- **各向同性 One-Euro 滤波**（`IsotropicOneEuroFilter2D`）：x/y 共用 cutoff 与 alpha，旋转不变，圆弧不再被拉弯（R50 径向误差 2.77 → 0.58mm）。
+- **双带直线拟合拐角检测** `detectLineCorners` + **保角自适应平滑** `adaptiveSmoothDense` + **切段重建**：60°/90°/140° 拐角平滑后保持 55~68° / 85~96° / 134~145°，顶点偏离 < 1.2mm。
+- 报告：`V2.3.2-立体抓轴与锐角保持.md`。
+
+## V2.3.1 — 实机反馈三项修复
+
+- 右手画笔白点跟手、落在双指交汇点（拇指 4 与食指 8 中点）、离手即消失。
+- 屏幕对齐笔迹路径：屏幕 One-Euro 平滑 + 深度平滑 + 相机射线 ∩ z=深度平面反投影。
+- 左手抓轴重做（阈值放宽、抓取帧不跳变、逐帧限速收敛）。
+
+## V2.3 — 左手抓轴旋转 + 两步流程
+
+- 左手「抓轴」交互（捏住 X/Y/Z 拖动旋转坐标系，原点锁定、三轴刚体）；坐标系只能旋转不能平移；笔画随坐标系一起旋转。
+- 两步流程：空间画布（2D 平面 / 3D 立体）→ 三维模型（预览 + 勾选导出 STL）。
+
+## V2.2 — Camera Overlay 统一空间画布
+
+- 摄像头画面 + 透明 WebGL + 2D 手部叠加三层架构；笔画 / Mesh / 模型三方同步；平面约束建模与自动重建实体；命令式撤销重做。
+
+## V2.1 — 交互简化与缺陷修复
+
+- 空间模式自动开始双手识别；工具栏精简；重叠线条布尔并集自动修复；草图控件收敛。
+
+## V2.0 — 双手空间绘画与多轮廓建模
+
+- 双手身份识别与镜像处理；多轮廓 / 孔洞 / 独立实体 / 嵌套岛；定向草图平面；Watertight 校验与统一 STL 导出。

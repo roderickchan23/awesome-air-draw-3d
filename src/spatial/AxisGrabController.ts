@@ -22,6 +22,18 @@ export interface AxisGrabInput {
   origin: ScreenPoint;
   /** 三根轴端点（世界原点 + 轴方向 × FRAME_GIZMO_SIZE）的屏幕投影；不可投影为 null。 */
   endpoints: Record<FrameAxis, ScreenPoint | null>;
+  /**
+   * 左手当前是否「可跟踪」（V2.3.4 新增，缺省 true）。
+   * false 表示手部关键点暂时丢失（仍处于手部状态机的宽限期内）：
+   * 已抓住的轴会被保留、旋转被冻结，而不是立刻释放。
+   */
+  trackingAvailable?: boolean;
+  /**
+   * 手部已丢失的时长（毫秒，V2.3.4 新增，可选）。
+   * 由 HandStateManager 的 heldMs 提供时，与手部状态机的宽限期严格一致；
+   * 不提供时由控制器用自己的计时（timeSec）兜底。
+   */
+  trackingLostForMs?: number;
   /** 时间戳（秒），用于拖动点平滑；缺省按 60fps 自增。 */
   timeSec?: number;
 }
@@ -63,6 +75,11 @@ export interface AxisGrabConfig {
   dragBeta: number;
   /** 拖动点 One-Euro 平滑：导数截止频率（Hz）。 */
   dragDCutoff: number;
+  /**
+   * 手部跟踪丢失后的宽限期（秒，V2.3.4 新增，默认 0.35 = 350ms）。
+   * 宽限期内保留已抓住的轴并冻结旋转；超时后才释放。
+   */
+  trackingGraceSec: number;
 }
 
 export const DEFAULT_AXIS_GRAB_CONFIG: AxisGrabConfig = {
@@ -76,7 +93,8 @@ export const DEFAULT_AXIS_GRAB_CONFIG: AxisGrabConfig = {
   deadbandDeg: 0.15,
   dragMinCutoff: 0.8,
   dragBeta: 0.04,
-  dragDCutoff: 0.4
+  dragDCutoff: 0.4,
+  trackingGraceSec: 0.35
 };
 
 function dist2D(a: ScreenPoint, b: ScreenPoint): number {
@@ -136,6 +154,14 @@ function angleBetween(a: THREE.Vector3, b: THREE.Vector3): number {
  *     - 原点锁死、三轴作为刚体一起转并始终保持两两垂直；单帧限速、过原点附近不翻面。
  *  4. 松开捏合 → 释放。
  *
+ * 跟踪中断处理（V2.3.4）：
+ *  - 手部关键点暂时丢失（仍在手部状态机的 350ms 宽限期内）时，**不释放**已抓住的轴：
+ *    保留抓取状态与当前旋转，冻结旋转更新（delta = null），画面上也不产生跳动；
+ *  - 宽限期到期（手确实离开）才释放，并按「松开」流程提交旋转；
+ *  - 重新捕获到同一只手时，以新的捏合点**重置拖动参考方向**（不产生旋转），
+ *    之后继续跟手，避免恢复瞬间出现突兀的角度跳变；
+ *  - 恢复瞬间若发现用户已松开捏合 → 直接释放。
+ *
  * 纯逻辑，不依赖 DOM / WebGL，可直接单元测试。
  */
 export class AxisGrabController {
@@ -147,6 +173,8 @@ export class AxisGrabController {
   private readonly dragFilter: OneEuroFilter2D;
   private clockSec = 0;
   private hover: FrameAxis | null = null;
+  /** 跟踪中断的起始时刻（秒）；null 表示当前没有中断。 */
+  private interruptedSinceSec: number | null = null;
 
   constructor(config: Partial<AxisGrabConfig> = {}) {
     this.cfg = { ...DEFAULT_AXIS_GRAB_CONFIG, ...config };
@@ -170,12 +198,18 @@ export class AxisGrabController {
     };
   }
 
+  /** 供单元测试/调试观察：当前是否处于「跟踪中断（冻结旋转）」状态。 */
+  get trackingInterrupted(): boolean {
+    return this.interruptedSinceSec !== null;
+  }
+
   /** 清空抓取状态（停止采集 / 重置跟踪时调用）。 */
   reset(): void {
     this.grabbed = null;
     this.dir = null;
     this.hover = null;
     this.ballRadiusPx = 0;
+    this.interruptedSinceSec = null;
     this.dragFilter.reset();
   }
 
@@ -193,15 +227,47 @@ export class AxisGrabController {
     const mid: ScreenPoint | null = hasBoth
       ? { x: (input.thumb!.x + input.index!.x) / 2, y: (input.thumb!.y + input.index!.y) / 2 }
       : null;
+    // 跟踪可用 = 关键点存在 且 上游声明手部可跟踪（V2.3.4）
+    const trackingAvailable = (input.trackingAvailable ?? true) && hasBoth;
 
-    const candidate = hasBoth && mid
+    const candidate = trackingAvailable && mid
       ? this.pickAxis(mid, input.thumb!, input.index!, input.origin, input.endpoints)
       : null;
     this.hover = candidate;
     result.hoverAxis = candidate;
 
-    // --- 已抓住：保持捏合则按虚拟球映射跟随手指；松开或手丢失即释放 ---
+    // --- 已抓住 ---
     if (this.grabbed) {
+      // ① 跟踪中断：冻结旋转、保留抓取状态，宽限期内不释放（V2.3.4）
+      if (!trackingAvailable) {
+        if (this.interruptedSinceSec === null) this.interruptedSinceSec = timeSec;
+        const lostForMs = input.trackingLostForMs
+          ?? Math.max(0, (timeSec - this.interruptedSinceSec) * 1000);
+        if (lostForMs >= this.cfg.trackingGraceSec * 1000) {
+          this.release(result); // 宽限期到期：手确实丢了 → 释放
+        } else {
+          result.grabbedAxis = this.grabbed; // 保持抓取，旋转冻结（delta 保持 null）
+        }
+        return result;
+      }
+
+      // ② 重新捕获到同一只手：重置拖动参考，避免突然的旋转跳变（V2.3.4）
+      if (this.interruptedSinceSec !== null) {
+        this.interruptedSinceSec = null;
+        if (!input.pinch || !mid || !this.dir) {
+          // 中断期间（或恢复瞬间）用户已松开捏合 → 释放
+          this.release(result);
+          return result;
+        }
+        // 以新的捏合点重新锚定参考方向：坐标系不跳变，后续移动继续驱动旋转
+        this.dir = virtualBallDirection(mid, input.origin, this.ballRadiusPx);
+        this.dragFilter.reset();
+        this.dragFilter.filter(mid.x, mid.y, timeSec);
+        result.grabbedAxis = this.grabbed;
+        return result; // 本帧不产生旋转
+      }
+
+      // ③ 正常拖动：松开捏合 → 释放；否则按虚拟球映射跟随手指
       if (!input.pinch || !mid || !this.dir) {
         this.release(result);
         return result;
@@ -234,6 +300,7 @@ export class AxisGrabController {
       this.dragFilter.reset();
       this.dragFilter.filter(mid.x, mid.y, timeSec);
       this.grabbed = candidate;
+      this.interruptedSinceSec = null;
       result.grabbedAxis = candidate;
       result.justGrabbed = true;
     }
@@ -244,6 +311,7 @@ export class AxisGrabController {
     this.grabbed = null;
     this.dir = null;
     this.ballRadiusPx = 0;
+    this.interruptedSinceSec = null;
     this.dragFilter.reset();
     result.grabbedAxis = null;
     result.justReleased = true;
