@@ -1,0 +1,24 @@
+{
+  "steps": [
+    "遮罩与诊断面板: {\"maskExists\":true,\"order\":true,\"opacity\":0.55,\"pointerEvents\":\"none\",\"zIndex\":\"1\",\"threeZ\":\"2\",\"handZ\":\"3\",\"debugPanel\":true,\"debugText\":\"[HAND DEBUG] t=2109\\nRaw detection: 0\\nLeft: identity=NONE tra\"}",
+    "背景淡化 80% → opacity=0.8",
+    "背景淡化 25% → opacity=0.25",
+    "背景淡化 0% → opacity=0",
+    "背景淡化 55% → opacity=0.55",
+    "调试句柄: {\"hasDebug\":true,\"count\":0,\"models\":0}",
+    "清空前: {\"strokes\":2,\"models\":2,\"canUndo\":true}",
+    "清空后: {\"strokes\":0,\"models\":2,\"canUndo\":true,\"canRedo\":false,\"active\":false}",
+    "撤销后: {\"strokes\":2,\"models\":2}",
+    "重做后: {\"strokes\":0,\"models\":2}",
+    "未启用 debugHands 时诊断面板存在: false"
+  ],
+  "exceptions": [],
+  "consoleErrors": [],
+  "shots": [
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v24_3-check\\01-debug-panel-mask.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v24_3-check\\02-before-clear.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v24_3-check\\03-after-clear.png",
+    "E:\\各种任务\\awesome-air-draw-3d\\output\\v24_3-check\\04-after-redo.png"
+  ],
+  "ok": true
+}

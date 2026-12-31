@@ -4,6 +4,7 @@ import type { HandTracker } from '../camera/HandTracker';
 import type { SkeletonRenderer } from '../camera/SkeletonRenderer';
 import { BimanualGestureManager, type BimanualState } from '../camera/BimanualGestureManager';
 import { NO_HAND_STATE, pinchTip } from '../camera/GestureDetector';
+import { formatHandTrackingDebug, type HandTrackingDebug } from '../camera/HandTrackingDebug';
 import { IsotropicOneEuroFilter2D } from '../geometry/OneEuroFilter';
 import { measurePalmWidthPixels } from '../spatial/PalmOrientation';
 import { SpatialController, type SpatialControllerStatus } from '../spatial/SpatialController';
@@ -151,10 +152,21 @@ export class V2Controller {
   /** 最近一帧的双手状态（供归中事件重建抓轴基准；不替代每帧状态更新）。 */
   private lastBimanualState: BimanualState | null = null;
   private lastUiUpdate = 0;
+  // ---------------- V2.4.3 手部追踪诊断（?debugHands=1） ----------------
+  /** 仅当 URL 带 ?debugHands=1 时启用；默认关闭，生产 UI 保持干净。 */
+  private readonly handDebugEnabled: boolean;
+  private handDebugEl: HTMLElement | null = null;
+  private handDebugLastSignature = '';
+  private lastRawHands: Array<{ handedness: string; score: number; wrist: { x: number; y: number } }> = [];
+  private lastRawTimestamp = 0;
   private disposed = false;
 
   constructor(private readonly host: V2Host, options: { overlayFactory?: () => CameraOverlayWorkspace } = {}) {
     this.overlayFactory = options.overlayFactory;
+    // V2.4.3 诊断面板：?debugHands=1 时启用（默认关闭，不影响生产 UI）。
+    this.handDebugEnabled =
+      typeof location !== 'undefined' &&
+      new URLSearchParams(location.search).get('debugHands') === '1';
     const settings = host.getSettings();
     this.bimanual = new BimanualGestureManager({
       pinch: {
@@ -377,6 +389,18 @@ export class V2Controller {
     ));
     this.overlay.setCoordinateFrame(this.spatialController.frame.quaternion);
     this.overlay.setMirrored(this.host.getSettings().mirrorCamera);
+    // V2.4.3：应用「背景淡化」白色遮罩（设置面板 → backgroundMaskOpacity%）。
+    // 测试注入的 overlay 替身可能未实现该方法 → 做能力探测。
+    if (typeof (this.overlay as Partial<CameraOverlayWorkspace>).setMaskOpacity === 'function') {
+      this.overlay.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
+    }
+    // V2.4.3：诊断面板（?debugHands=1）。
+    if (this.handDebugEnabled && !this.handDebugEl) {
+      this.handDebugEl = document.createElement('div');
+      this.handDebugEl.className = 'hand-debug-panel';
+      this.handDebugEl.textContent = '[HAND DEBUG] 等待手部数据…';
+      byId('spatialViewport').appendChild(this.handDebugEl);
+    }
     this.strokeEditor = new SpatialStrokeEditor(this.overlay.scene, this.strokeDoc);
     if (import.meta.env?.DEV) {
       // 仅开发模式：给端到端脚本提供叠加层/控制器句柄（生产构建会被摇掉）
@@ -702,7 +726,143 @@ export class V2Controller {
         if (this.strokeDoc.redo()) this.afterDocChange();
         break;
       }
+      case 'clearAll': {
+        this.clearAllStrokes();
+        break;
+      }
     }
+  }
+
+  /**
+   * V2.4.3：构建手部追踪诊断快照（检测 → 身份 → 捏合 → 抓轴 四阶段）。
+   * 仅供 `?debugHands=1` 的面板与测试使用；不含图像数据。
+   */
+  private buildHandTrackingDebug(state: BimanualState): HandTrackingDebug {
+    const identity = this.bimanual.lastIdentityDebug;
+    const hand = (h: BimanualState['left']) => ({
+      detected: h.detected,
+      assigned: h.detected || (h.tracking === 'held' && h.pinch.trackingLost === true),
+      tracked: h.tracking === 'detected',
+      pinchActive: h.pinch.pinching,
+      trackingLossDurationMs: Number.isFinite(h.heldMs) ? h.heldMs : -1,
+      pinchNormalizedDistance: Number.isFinite(h.pinch.normalizedDistance) ? h.pinch.normalizedDistance : undefined,
+      pinchHandScale: h.pinch.handScale
+    });
+    return {
+      timestamp: this.lastRawTimestamp || state.timestamp,
+      detectedHandCount: this.lastRawHands.length,
+      rawHands: this.lastRawHands.map((h) => ({
+        handedness: h.handedness,
+        handednessScore: h.score,
+        wrist: h.wrist
+      })),
+      leftHand: hand(state.left),
+      rightHand: hand(state.right),
+      identity: {
+        reportedRole: identity?.reportedRole,
+        reportedConfidence: identity?.reportedConfidence,
+        assignedRole: identity?.assignedRole,
+        overrideReason: identity?.overrideReason ?? null
+      },
+      axisDrag: {
+        state: this.axisGrab.dragState,
+        grabbedAxis: this.axisGrab.grabbedAxis ?? undefined,
+        lastReleaseReason: this.axisGrab.releaseReason
+      }
+    };
+  }
+
+  /** V2.4.3：刷新诊断面板（150ms 节流）；仅在签名变化时输出 console，避免刷屏。 */
+  private updateHandDebugPanel(state: BimanualState): void {
+    if (!this.handDebugEl) return;
+    const snapshot = this.buildHandTrackingDebug(state);
+    const text = formatHandTrackingDebug(snapshot);
+    this.handDebugEl.textContent = text;
+    const signature = [
+      snapshot.detectedHandCount,
+      snapshot.identity.reportedRole,
+      snapshot.identity.overrideReason,
+      snapshot.axisDrag.state,
+      snapshot.axisDrag.grabbedAxis,
+      snapshot.leftHand.tracked,
+      snapshot.rightHand.tracked
+    ].join('|');
+    if (signature !== this.handDebugLastSignature) {
+      this.handDebugLastSignature = signature;
+      console.info(`%c${text}`, 'color:#7fb0ff');
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // V2.4.3 清空全部笔画
+  // ------------------------------------------------------------------
+
+  /** 是否存在可清空的 3D 笔画 / 2D 轮廓 / 进行中的笔画。 */
+  private get canClearAll(): boolean {
+    return (
+      this.strokeDoc.count > 0 ||
+      this.orientedContours.length > 0 ||
+      this.orientedCurrent.length > 0 ||
+      this.spatialDrawing.strokes.current !== null
+    );
+  }
+
+  /**
+   * 「清空全部笔画」（一个可撤销操作）：
+   *  - 移除全部已完成 3D 笔画、2D 平面轮廓、进行中的笔画与预览；
+   *  - 撤销恢复清空前的笔画与轮廓，重做再次清空；
+   *  - **不停止相机 / 不重置追踪 / 不动坐标系 / 不删除「三维模型」页已生成模型**
+   *    （笔画→模型映射被断开，模型对象保留，可继续导出；撤销时映射一并恢复）。
+   */
+  private clearAllStrokes(): void {
+    if (!this.canClearAll) {
+      this.notify('没有可清空的笔画', 'info', '画布上没有 3D 笔画或 2D 轮廓。');
+      return;
+    }
+    const docSnapshot = this.strokeDoc.removeAllRaw();
+    const contoursSnapshot = this.orientedContours.map((c) => ({ id: c.id, points: c.points.map((p) => ({ ...p })) }));
+    const currentSnapshot = this.orientedCurrent.map((p) => ({ ...p }));
+    // 断开「笔画 → 生成模型」映射：模型对象保留（区别于单笔删除的跟随删除语义）。
+    const mappingSnapshot = new Map(this.strokeModels);
+    this.strokeModels.clear();
+    // 取消进行中的笔画、2D 轮廓与预览（不动相机 / 追踪 / 坐标系）。
+    this.spatialDrawing.reset();
+    this.orientedContours = [];
+    this.orientedCurrent = [];
+    this.planeTipScreen = null;
+    this.planeTipFilter.reset();
+    this.overlay?.setPreviewLine(null);
+    this.overlay?.setCursor(null);
+    this.overlay?.setBrushTip(null);
+    this.selection.select(null);
+    if (docSnapshot.length > 0 || contoursSnapshot.length > 0 || currentSnapshot.length > 0) {
+      this.strokeDoc.pushCommand({
+        label: 'clear all strokes',
+        undo: () => {
+          this.strokeDoc.restoreAll(docSnapshot);
+          for (const [sid, mid] of mappingSnapshot) this.strokeModels.set(sid, mid);
+          this.orientedContours = contoursSnapshot.map((c) => ({ id: c.id, points: c.points.map((p) => ({ ...p })) }));
+          this.orientedCurrent = currentSnapshot.map((p) => ({ ...p }));
+          this.afterDocChange();
+          this.toolbar.setClearEnabled(this.canClearAll);
+        },
+        redo: () => {
+          this.strokeDoc.removeAllRaw();
+          this.strokeModels.clear();
+          this.orientedContours = [];
+          this.orientedCurrent = [];
+          this.afterDocChange();
+          this.toolbar.setClearEnabled(this.canClearAll);
+        }
+      });
+    }
+    this.afterDocChange();
+    this.toolbar.setClearEnabled(this.canClearAll);
+    this.notify(
+      '已清空全部笔画',
+      'success',
+      '已移除全部 3D 笔画与 2D 轮廓（撤销可恢复）；已生成的模型保留在「三维模型」页。'
+    );
   }
 
   // ------------------------------------------------------------------
@@ -721,6 +881,7 @@ export class V2Controller {
     this.applySelectionVisuals();
     this.renderStrokePanel();
     this.toolbar.setHistory(this.strokeDoc.canUndo, this.strokeDoc.canRedo);
+    this.toolbar.setClearEnabled(this.canClearAll);
     this.updateExportEnabled();
   }
 
@@ -1000,6 +1161,10 @@ export class V2Controller {
     if (key === 'smoothingLevel') {
       const label = document.getElementById('spSmoothLabel');
       if (label) label.textContent = `${this.spatialSettings.smoothingLevel}%`;
+    }
+    if (key === 'backgroundMaskOpacity') {
+      // V2.4.3：背景淡化 0~80% → 遮罩不透明度 0~0.8（纯视觉层，不影响推理输入）。
+      this.overlay?.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
     }
     this.spatialDrawing.configure(
       {
@@ -1401,6 +1566,13 @@ export class V2Controller {
       const frame = tracker.detectBimanual(this.host.getVideo(), now, settings.handLossGraceMs);
       const state = this.bimanual.update(frame);
       this.lastBimanualState = state;
+      // V2.4.3 诊断：记录 MediaPipe 原始检测（数量 / 标签 / 置信度 / 手腕位置）。
+      this.lastRawHands = frame.hands.map((h) => ({
+        handedness: h.handedness,
+        score: h.handednessConfidence,
+        wrist: { x: h.landmarks[0]?.x ?? 0, y: h.landmarks[0]?.y ?? 0 }
+      }));
+      this.lastRawTimestamp = frame.timestamp;
       if (frame.error) {
         this.notify('手部识别帧异常', 'warning', '已保持当前模型与坐标系；可切换 CPU 后端或降低分辨率。', 4000);
       }
@@ -1462,6 +1634,10 @@ export class V2Controller {
         }
         // 左手：拇指+食指捏住 X / Y / Z 轴拖动 → 相对旋转坐标系（原点锁定，三轴整体联动）
         controllerStatus = this.updateAxisGrab(left, overlay, now);
+        // V2.4.3 诊断面板刷新（150ms 节流；仅在 ?debugHands=1 时有内容）。
+        if (this.handDebugEnabled && now - this.lastUiUpdate > 150) {
+          this.updateHandDebugPanel(state);
+        }
 
         // 2D 模式：当前坐标系的 XY 平面即绘图平面，随坐标轴旋转实时跟随
         if (this.drawConstraint === 'plane' && this.activeTool === 'draw') {

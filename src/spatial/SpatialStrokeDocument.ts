@@ -354,6 +354,39 @@ export class SpatialStrokeDocument {
   }
 
   /**
+   * V2.4.3：对当前全部笔画做深拷贝快照（含顺序），供「清空全部笔画」的
+   * 可撤销命令在 undo 时完整还原。不修改文档状态、不入撤销栈。
+   */
+  snapshotAll(): StrokeRecord[] {
+    return this.order.map((id) => cloneRecord(this.records.get(id)!));
+  }
+
+  /**
+   * V2.4.3：把快照恢复为文档全部内容（替换现有内容）。
+   * 仅供「清空全部笔画」命令的 undo / redo 闭包使用；不入撤销栈。
+   */
+  restoreAll(snapshot: readonly StrokeRecord[]): void {
+    this.records.clear();
+    this.order.length = 0;
+    for (const rec of snapshot) {
+      this.records.set(rec.id, cloneRecord(rec));
+      this.order.push(rec.id);
+    }
+  }
+
+  /**
+   * V2.4.3：移除全部笔画但**不入撤销栈**（命令由调用方用 pushCommand 组装，
+   * 以便把 2D 轮廓 / 预览等一起并入同一个可撤销操作）。
+   * @returns 被移除笔画的深拷贝快照（按原顺序）
+   */
+  removeAllRaw(): StrokeRecord[] {
+    const snapshot = this.snapshotAll();
+    this.records.clear();
+    this.order.length = 0;
+    return snapshot;
+  }
+
+  /**
    * 撤销一步。
    * @returns 是否有可撤销的命令
    */

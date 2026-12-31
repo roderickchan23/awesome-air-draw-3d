@@ -34,6 +34,12 @@ export function expect(actual: unknown) {
     toHaveLength(expected: number): void {
       assert.strictEqual((actual as { length: number }).length, expected);
     },
+    toContain(fragment: string): void {
+      assert.ok(
+        String(actual).includes(fragment),
+        `Expected ${JSON.stringify(String(actual).slice(0, 400))} to contain ${JSON.stringify(fragment)}`
+      );
+    },
     toMatch(regex: RegExp): void {
       assert.match(String(actual), regex);
     },

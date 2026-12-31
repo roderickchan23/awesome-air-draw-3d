@@ -19,6 +19,13 @@ export interface PinchConfig {
   stabilizeFrames?: number;
   /** Milliseconds of hand loss tolerated before releasing an active pinch. */
   graceMs?: number;
+  /**
+   * V2.4.3：手掌投影宽度的「慢收缩」系数（0~1，每帧）。
+   * 手掌转向侧立 / 手背朝镜头时投影掌宽会骤然变小，若掌宽直接参与归一化，
+   * 捏合比例会被瞬间抬高 → 正在拖拽的捏合被误判释放。
+   * 掌宽变大立即跟随、变小按该系数缓慢收缩，保证旋转过程中捏合判定稳定。
+   */
+  scaleShrinkRate?: number;
 }
 
 export interface PinchState {
@@ -34,6 +41,10 @@ export interface PinchState {
   trackingLost: boolean;
   /** Milliseconds elapsed since the last genuine hand detection. */
   heldMs: number;
+  /** V2.4.3 调试：本帧使用的掌宽尺度（与 normalizedDistance 的分母一致）。 */
+  handScale?: number;
+  /** V2.4.3 调试：未经尺度保持的原始比例（当前投影掌宽归一化）。 */
+  rawNormalizedDistance?: number;
 }
 
 export const NO_HAND_STATE: PinchState = {
@@ -80,6 +91,9 @@ export class GestureDetector {
   private lastHandTime = -Infinity;
   /** Recent index fingertip history (normalized coordinates), capped for memory safety. */
   private pointHistory: Point2D[] = [];
+  /** V2.4.3：慢收缩的掌宽尺度（归一化单位）；丢失重置后为 null。 */
+  private handScale: number | null = null;
+  private scaleShrinkRate: number;
 
   constructor(config: PinchConfig = {
     startThreshold: 0.28,
@@ -92,6 +106,7 @@ export class GestureDetector {
     this.smoothing = config.smoothing ?? 0;
     this.stabilizeFrames = Math.max(1, Math.round(config.stabilizeFrames ?? 1));
     this.graceMs = Math.max(0, config.graceMs ?? 0);
+    this.scaleShrinkRate = Math.max(0.5, Math.min(0.999, config.scaleShrinkRate ?? 0.94));
   }
 
   configure(config: PinchConfig): void {
@@ -105,6 +120,9 @@ export class GestureDetector {
       this.stabilizeFrames = Math.max(1, Math.round(config.stabilizeFrames));
     }
     if (config.graceMs !== undefined) this.graceMs = Math.max(0, config.graceMs);
+    if (config.scaleShrinkRate !== undefined) {
+      this.scaleShrinkRate = Math.max(0.5, Math.min(0.999, config.scaleShrinkRate));
+    }
   }
 
   reset(): void {
@@ -114,10 +132,16 @@ export class GestureDetector {
     this.releaseFrames = 0;
     this.lastHandTime = -Infinity;
     this.pointHistory = [];
+    this.handScale = null;
   }
 
   get history(): readonly Point2D[] {
     return this.pointHistory;
+  }
+
+  /** V2.4.3：当前使用的慢收缩掌宽尺度（调试 / 测试观察）。 */
+  get currentHandScale(): number | null {
+    return this.handScale;
   }
 
   update(
@@ -145,6 +169,7 @@ export class GestureDetector {
       this.smoothedDistance = null;
       this.startFrames = 0;
       this.releaseFrames = 0;
+      this.handScale = null;
       return { ...NO_HAND_STATE, justReleased: wasPinching, heldMs };
     }
 
@@ -159,7 +184,17 @@ export class GestureDetector {
     const ar = this.aspectRatio;
     const palmWidth = Math.hypot((palmRight.x - palmLeft.x) * ar, palmRight.y - palmLeft.y);
     const pinchDistance = Math.hypot((thumb.x - index.x) * ar, thumb.y - index.y);
-    const rawDistance = palmWidth > 1e-4 ? pinchDistance / palmWidth : Infinity;
+    // V2.4.3：旋转稳定的掌宽尺度 —— 变大立即跟随，变小缓慢收缩。
+    // 手掌转向侧立时投影掌宽骤减，若直接用当前掌宽归一化，捏合比例会被瞬间抬高，
+    // 连续 stabilizeFrames 帧超阈值就会把正在拖拽的捏合误判为松开（连续旋转中断的成因之一）。
+    if (this.handScale === null || palmWidth >= this.handScale) {
+      this.handScale = palmWidth;
+    } else {
+      this.handScale = this.handScale * this.scaleShrinkRate + palmWidth * (1 - this.scaleShrinkRate);
+    }
+    const scale = Math.max(this.handScale, 1e-4);
+    const rawDistance = pinchDistance / scale;
+    const rawByCurrentWidth = palmWidth > 1e-4 ? pinchDistance / palmWidth : Infinity;
     this.smoothedDistance = this.smoothedDistance === null || this.smoothing <= 0
       ? rawDistance
       : this.smoothedDistance + this.smoothing * (rawDistance - this.smoothedDistance);
@@ -193,7 +228,9 @@ export class GestureDetector {
       justReleased: wasPinching && !this.pinching,
       handDetected: true,
       trackingLost: false,
-      heldMs: 0
+      heldMs: 0,
+      handScale: this.handScale ?? undefined,
+      rawNormalizedDistance: Number.isFinite(rawByCurrentWidth) ? rawByCurrentWidth : undefined
     };
   }
 }

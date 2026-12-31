@@ -49,6 +49,22 @@ export interface AxisGrabResult {
   justReleased: boolean;
 }
 
+/** V2.4.3：释放原因（诊断面板 / 测试观察）。 */
+export type AxisReleaseReason =
+  | 'pinch-released'
+  | 'tracking-lost-timeout'
+  | 'no-landmarks'
+  | 'reset';
+
+/**
+ * V2.4.3：抓取状态机的外显状态。
+ *  - IDLE      未抓取（采集新抓取需要完整的命中测试 + 捏合）；
+ *  - DRAGGING  已抓住且跟踪可用：只依赖「同一只手仍在跟踪 + 捏合仍在」，
+ *              **不再每帧重跑初始命中测试**（手掌转动改变指尖投影不影响已抓取的拖拽）；
+ *  - FROZEN    跟踪暂时丢失（宽限期内）：保留轴与旋转，冻结更新。
+ */
+export type AxisDragState = 'IDLE' | 'DRAGGING' | 'FROZEN';
+
 export interface AxisGrabConfig {
   /** 捏合点（两指尖中点）到轴的屏幕距离阈值（CSS px）。 */
   grabRadiusPx: number;
@@ -177,6 +193,8 @@ export class AxisGrabController {
   private interruptedSinceSec: number | null = null;
   /** 最近一次 update() 的时间戳（秒），供归中重建基准时使用。 */
   private lastTimeSec = 0;
+  /** V2.4.3：最近一次释放的原因（诊断 / 测试）。 */
+  private lastReleaseReason: AxisReleaseReason | null = null;
 
   constructor(config: Partial<AxisGrabConfig> = {}) {
     this.cfg = { ...DEFAULT_AXIS_GRAB_CONFIG, ...config };
@@ -205,6 +223,17 @@ export class AxisGrabController {
     return this.interruptedSinceSec !== null;
   }
 
+  /** V2.4.3：抓取状态机外显状态（诊断面板 / 测试）。 */
+  get dragState(): AxisDragState {
+    if (!this.grabbed) return 'IDLE';
+    return this.interruptedSinceSec !== null ? 'FROZEN' : 'DRAGGING';
+  }
+
+  /** V2.4.3：最近一次释放的原因；抓取中或尚未释放过为 null。 */
+  get releaseReason(): AxisReleaseReason | null {
+    return this.lastReleaseReason;
+  }
+
   /** 清空抓取状态（停止采集 / 重置跟踪时调用）。 */
   reset(): void {
     this.grabbed = null;
@@ -213,6 +242,7 @@ export class AxisGrabController {
     this.ballRadiusPx = 0;
     this.interruptedSinceSec = null;
     this.dragFilter.reset();
+    this.lastReleaseReason = 'reset';
   }
 
   /**
@@ -266,6 +296,8 @@ export class AxisGrabController {
     result.hoverAxis = candidate;
 
     // --- 已抓住 ---
+    // V2.4.3 语义：DRAGGING 状态只依赖「同一只手仍在跟踪 + 捏合仍在」，
+    // 绝不重跑初始命中测试 —— 手掌转动改变指尖投影不应打断已建立的抓取。
     if (this.grabbed) {
       // ① 跟踪中断：冻结旋转、保留抓取状态，宽限期内不释放（V2.3.4）
       if (!trackingAvailable) {
@@ -273,7 +305,7 @@ export class AxisGrabController {
         const lostForMs = input.trackingLostForMs
           ?? Math.max(0, (timeSec - this.interruptedSinceSec) * 1000);
         if (lostForMs >= this.cfg.trackingGraceSec * 1000) {
-          this.release(result); // 宽限期到期：手确实丢了 → 释放
+          this.release(result, 'tracking-lost-timeout'); // 宽限期到期：手确实丢了 → 释放
         } else {
           result.grabbedAxis = this.grabbed; // 保持抓取，旋转冻结（delta 保持 null）
         }
@@ -285,7 +317,7 @@ export class AxisGrabController {
         this.interruptedSinceSec = null;
         if (!input.pinch || !mid || !this.dir) {
           // 中断期间（或恢复瞬间）用户已松开捏合 → 释放
-          this.release(result);
+          this.release(result, input.pinch ? 'no-landmarks' : 'pinch-released');
           return result;
         }
         // 以新的捏合点重新锚定参考方向：坐标系不跳变，后续移动继续驱动旋转
@@ -297,8 +329,12 @@ export class AxisGrabController {
       }
 
       // ③ 正常拖动：松开捏合 → 释放；否则按虚拟球映射跟随手指
-      if (!input.pinch || !mid || !this.dir) {
-        this.release(result);
+      if (!input.pinch) {
+        this.release(result, 'pinch-released');
+        return result;
+      }
+      if (!mid || !this.dir) {
+        this.release(result, 'no-landmarks');
         return result;
       }
       const p = this.filteredDirection(mid, input.origin, timeSec);
@@ -330,18 +366,20 @@ export class AxisGrabController {
       this.dragFilter.filter(mid.x, mid.y, timeSec);
       this.grabbed = candidate;
       this.interruptedSinceSec = null;
+      this.lastReleaseReason = null;
       result.grabbedAxis = candidate;
       result.justGrabbed = true;
     }
     return result;
   }
 
-  private release(result: AxisGrabResult): void {
+  private release(result: AxisGrabResult, reason: AxisReleaseReason): void {
     this.grabbed = null;
     this.dir = null;
     this.ballRadiusPx = 0;
     this.interruptedSinceSec = null;
     this.dragFilter.reset();
+    this.lastReleaseReason = reason;
     result.grabbedAxis = null;
     result.justReleased = true;
   }

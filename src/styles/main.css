@@ -466,19 +466,43 @@ body {
   background: #0a0f16;
 }
 .overlay-video.mirrored { transform: scaleX(-1); }
-.overlay-three-host {
+/* V2.4.3：白色半透明相机遮罩（背景淡化）。位于视频之上、WebGL 笔画与 2D 手部骨架之下；
+   纯视觉层：pointer-events: none，不参与 MediaPipe 推理（推理始终读取原始 <video> 解码帧）。 */
+.overlay-white-mask {
   position: absolute; inset: 0;
   z-index: 1;
+  background: #ffffff;
+  opacity: 0.55;
+  pointer-events: none;
+}
+.overlay-three-host {
+  position: absolute; inset: 0;
+  z-index: 2;
   pointer-events: none;
 }
 .overlay-three-host canvas { display: block; }
 .overlay-hand-canvas {
   position: absolute; inset: 0;
-  z-index: 2;
+  z-index: 3;
   pointer-events: none;
 }
 .overlay-workspace > * { pointer-events: none; }
 .overlay-workspace.overlay-input { pointer-events: auto; }
+
+/* V2.4.3：手部追踪诊断面板（?debugHands=1 才创建；纯只读，不拦截交互）。 */
+.hand-debug-panel {
+  position: absolute; top: 8px; left: 10px;
+  z-index: 6;
+  max-width: 460px;
+  padding: 8px 10px;
+  font: 11px/1.5 'Cascadia Mono', Consolas, monospace;
+  color: #d7e3f4;
+  background: rgba(6, 10, 16, 0.72);
+  border: 1px solid rgba(120, 160, 220, 0.35);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
 
 /* 统一空间画布工具栏 */
 .tool-group-label {

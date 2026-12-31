@@ -1,5 +1,5 @@
 import { CoordinateMapper } from './CoordinateMapper';
-import { HandIdentityManager, type ResolvedHands } from './HandIdentityManager';
+import { HandIdentityManager, type IdentityOverrideReason, type ResolvedHands } from './HandIdentityManager';
 import { HandStateManager, type HandRuntimeState } from './HandStateManager';
 import type { BimanualFrame, HandRole } from './BimanualTypes';
 import type { PinchConfig } from './GestureDetector';
@@ -29,6 +29,14 @@ export class BimanualGestureManager {
   private readonly states: Record<HandRole, HandStateManager>;
   private readonly mapper: CoordinateMapper;
   private config: BimanualConfig;
+  /** V2.4.3：最近一次身份决策的调试信息（诊断面板用）。 */
+  lastIdentityDebug: {
+    reportedRole: HandRole;
+    reportedConfidence: number;
+    assignedRole: HandRole;
+    overrideReason: IdentityOverrideReason | null;
+    flipStreak: number;
+  } | null = null;
 
   constructor(config: BimanualConfig) {
     this.config = config;
@@ -60,6 +68,7 @@ export class BimanualGestureManager {
 
   update(frame: BimanualFrame): BimanualState {
     const resolved = this.identity.resolve(frame);
+    this.lastIdentityDebug = resolved.identityDebug ?? null;
     const left = this.states.Left.update(
       resolved.left, frame.timestamp,
       resolved.left ? this.mapper.mapNormalized(resolved.left.landmarks[8].x, resolved.left.landmarks[8].y) : null,

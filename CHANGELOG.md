@@ -2,6 +2,24 @@
 
 本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
 
+## V2.4.3 — 连续手部追踪修复 + 清空全部笔画 + 背景淡化遮罩
+
+**实机问题**：双手同动 PASS、左手短时旋转 PASS，但**左手连续旋转 FAIL**——手姿态改变后识别中断，用户需反复重新抓取。
+
+- **根因定位（分层排查，诊断插桩 `?debugHands=1`）**：
+  - **Stage B 身份分配（主因）**：`HandIdentityManager` 完全忽略 `handednessConfidence`；手掌转到侧立 / 手背朝镜头时 MediaPipe 标签瞬时翻转（如 LEFT→RIGHT），单手场景中 `lastPositions.get(reported)` 无历史 → 既有的轨迹保护不触发 → 该手立即被改派为 RIGHT → 左手控制中断。
+  - **Stage C 捏合识别（次因）**：捏合距离按当前投影掌宽归一化；手掌转侧立时掌宽骤减 → 捏合比例被瞬间抬高 → 连续 `stabilizeFrames` 帧超释放阈值 → 活动捏合被误判松开 → 抓轴释放。
+  - **Stage A 原始检测 / Stage D 抓轴状态机**：代码排查未发现缺陷（抓取后本就不再重跑命中测试）；未调低任何 MediaPipe 置信度阈值。
+- **修复**：
+  - `HandIdentityManager`：单手场景「角色连续性 + 置信度滞回」——低置信度（<0.55）翻转沿用上一帧角色；高置信度冲突需连续 4 帧确认；位置跳到另一角色轨迹或新手出现在远处时立即接受；**不永久锁定角色**；`ResolvedHands.identityDebug` 暴露决策原因。
+  - `GestureDetector`：捏合归一化尺度改为「变大立即跟随、变小缓慢收缩」（0.94/帧），旋转中捏合判定稳定；`PinchState` 增加调试字段 `handScale` / `rawNormalizedDistance`。
+  - `AxisGrabController`：显式 `IDLE / DRAGGING / FROZEN` 状态与 `releaseReason`（pinch-released / tracking-lost-timeout / no-landmarks / reset），采集与持续拖拽语义分离（行为兼容）。
+  - 新增 `HandTrackingDebug` 快照与格式化器；`?debugHands=1` 时视口左上角诊断面板（默认关闭、无图像数据、状态签名变化才输出 console）。
+- **清空全部笔画**：工具栏「历史」区红色按钮；一次可撤销操作（`SpatialStrokeDocument.removeAllRaw/restoreAll` 快照命令），清除 3D 笔画、2D 轮廓、活动笔画、预览与选中态；**保留已生成模型**（断开笔画→模型映射）；空文档禁用；相机 / 追踪 / 坐标系不受影响。
+- **背景淡化遮罩**：`overlay-white-mask`（z1）位于视频（z0）之上、WebGL 笔画（z2）与 2D 骨架（z3）之下；默认 55%、设置面板「背景淡化」滑块 0–80%；`pointer-events:none`；MediaPipe 仍直接消费原始 `<video>` 帧。
+- **测试**：新增 `tests/V243TrackingAndUi.test.ts`（15 项）+ `assertHelpers.toContain`；`npm test` 194 → **209 / 209 PASS**（49 suites）；`tsc` 0 错；build PASS；v232 主流程 E2E 复跑 PASS（3876 三角形 Watertight）；v243 专项 E2E PASS（遮罩层序/滑块/诊断面板/清空撤销重做/模型保留）。
+- **状态**：`IMPLEMENTATION COMPLETED — WAITING FOR INDEPENDENT AUDIT`；真机手动测试未执行；未 commit / 未 push。
+
 ## V2.4.2 — 深度标定复核、跟踪丢失掌宽清理与归中同步
 
 **目标**：针对性修复三项确认问题，保留 V2.4.1 刚体变换架构，不做无关重构。

@@ -12,8 +12,10 @@ import type { HandRuntimeState } from '../camera/HandStateManager';
  *
  * DOM 层级（自下而上）：
  *   z0  overlay-video     摄像头实时画面（object-fit: cover）
- *   z1  three canvas      透明 WebGL 画布（alpha: true, clearColor 0）
- *   z2  overlay-canvas    2D 手部骨架 / 指尖光标 / 左手坐标轴指示
+ *   z1  overlay-white-mask 白色半透明遮罩（背景淡化，V2.4.3；纯视觉层，不参与推理）
+ *   z2  three canvas      透明 WebGL 画布（alpha: true, clearColor 0）
+ *   z3  overlay-canvas    2D 手部骨架 / 指尖光标 / 左手坐标轴指示
+ *   z6  hand-debug-panel  手部追踪诊断面板（?debugHands=1，V2.4.3）
  *   z10 状态徽标等交互 UI（由 V2Controller 管理）
  *
  * 统一坐标映射：视频层、2D 叠加层、Three 相机（NDC）全部经
@@ -37,6 +39,9 @@ export class CameraOverlayWorkspace {
   private mirrored = false;
   private showSkeleton = true;
   private overlayOpacity = 0.9;
+  /** V2.4.3：白色相机遮罩元素与当前不透明度（默认 55%，上限 80%）。 */
+  private maskEl: HTMLElement | null = null;
+  private _maskOpacity = 0.55;
 
   private previewLine: Line2 | null = null;
   private previewMaterial: LineMaterial | null = null;
@@ -79,6 +84,7 @@ export class CameraOverlayWorkspace {
     container.classList.add('overlay-workspace');
     container.innerHTML = `
       <video class="overlay-video" autoplay playsinline muted></video>
+      <div class="overlay-white-mask"></div>
       <div class="overlay-three-host"></div>
       <canvas class="overlay-hand-canvas"></canvas>
     `;
@@ -86,6 +92,8 @@ export class CameraOverlayWorkspace {
     this.overlay2d = container.querySelector('.overlay-hand-canvas')!;
     this.overlayCtx = this.overlay2d.getContext('2d')!;
     const threeHost = container.querySelector('.overlay-three-host')!;
+    this.maskEl = container.querySelector('.overlay-white-mask');
+    this.maskEl?.style.setProperty('opacity', String(this._maskOpacity));
 
     // --- 透明 WebGL 渲染器（绝不遮住摄像头画面） ---
     this.renderer = new THREE.WebGLRenderer({
@@ -181,6 +189,26 @@ export class CameraOverlayWorkspace {
 
   setOverlayOpacity(v: number): void {
     this.overlayOpacity = Math.max(0.2, Math.min(1, v));
+  }
+
+  /**
+   * V2.4.3：白色半透明相机遮罩（「背景淡化」）。
+   * 纯 CSS 视觉层，位于视频之上、WebGL 笔画 / 坐标轴与 2D 手部骨架之下；
+   * `pointer-events: none`，不拦截任何交互，也不修改 MediaPipe 的推理输入
+   * （HandTracker 始终直接消费 `<video>` 元素的原始解码帧）。
+   * @param v 不透明度 0~0.8（0 = 关闭；不允许全不透明以免遮住手部）。
+   */
+  setMaskOpacity(v: number): void {
+    this._maskOpacity = Math.max(0, Math.min(0.8, Number.isFinite(v) ? v : 0.55));
+    if (this.maskEl) this.maskEl.style.opacity = String(this._maskOpacity);
+  }
+
+  get maskElement(): HTMLElement | null {
+    return this.maskEl;
+  }
+
+  get maskOpacity(): number {
+    return this._maskOpacity;
   }
 
   /**

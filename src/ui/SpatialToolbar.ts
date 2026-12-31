@@ -6,7 +6,8 @@ export type SpatialToolbarAction =
   | { type: 'constraint'; constraint: DrawConstraint }
   | { type: 'toggleCapture' }
   | { type: 'undo' }
-  | { type: 'redo' };
+  | { type: 'redo' }
+  | { type: 'clearAll' };
 
 export interface SpatialToolbarCallbacks {
   onAction: (action: SpatialToolbarAction) => void;
@@ -14,7 +15,7 @@ export interface SpatialToolbarCallbacks {
 
 /**
  * V2.2 统一空间画布工具栏：
- * Draw（含 Free Space / Plane Lock 约束）、Select、Erase、Undo、Redo。
+ * Draw（含 Free Space / Plane Lock 约束）、Select、Erase、Undo、Redo、清空全部笔画（V2.4.3）。
  * Plane Lock 是 Draw 的几何约束开关，不是独立工作模式。
  */
 export class SpatialToolbar {
@@ -23,6 +24,7 @@ export class SpatialToolbar {
   private captureActive = false;
   private canUndo = false;
   private canRedo = false;
+  private canClear = false;
 
   constructor(
     private readonly root: HTMLElement,
@@ -50,13 +52,15 @@ export class SpatialToolbar {
       <div class="prop-row prop-btn-row">
         <button class="btn" data-ta="undo">撤销</button>
         <button class="btn" data-ta="redo">重做</button>
+        <button class="btn btn-danger" data-ta="clearAll" title="清空全部笔画与 2D 轮廓（可撤销；不影响模型页已生成模型）">清空全部笔画</button>
       </div>
       <p class="plain-hint">左手：拇指+食指捏住 X / Y / Z 轴（碰到即高亮）拖动可旋转坐标系；右手：捏合按当前工具执行（绘制 / 选择 / 擦除）。</p>
     `;
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-ta]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.callbacks.onAction({ type: btn.dataset.ta as 'toggleCapture' | 'undo' | 'redo' });
+        const type = btn.dataset.ta as 'toggleCapture' | 'undo' | 'redo' | 'clearAll';
+        this.callbacks.onAction({ type } as SpatialToolbarAction);
       });
     });
     this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
@@ -91,6 +95,8 @@ export class SpatialToolbar {
     const redo = this.root.querySelector<HTMLButtonElement>('[data-ta="redo"]');
     if (undo) undo.disabled = !this.canUndo;
     if (redo) redo.disabled = !this.canRedo;
+    const clearAll = this.root.querySelector<HTMLButtonElement>('[data-ta="clearAll"]');
+    if (clearAll) clearAll.disabled = !this.canClear;
     const planeState = this.root.querySelector<HTMLElement>('.tool-plane-state');
     if (planeState) {
       if (this.currentTool !== 'draw') {
@@ -134,6 +140,16 @@ export class SpatialToolbar {
     this.canUndo = canUndo;
     this.canRedo = canRedo;
     this.sync();
+  }
+
+  /** V2.4.3：「清空全部笔画」按钮可用性（无任何笔画 / 轮廓 / 活动笔画时禁用）。 */
+  setClearEnabled(enabled: boolean): void {
+    this.canClear = enabled;
+    this.sync();
+  }
+
+  get clearEnabled(): boolean {
+    return this.canClear;
   }
 
   /** 平面锁定状态在 2D 约束下恒为锁定（跟随坐标系），保留接口以兼容调用方。 */
