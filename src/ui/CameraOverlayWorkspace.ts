@@ -171,7 +171,26 @@ export class CameraOverlayWorkspace {
 
   /** 绑定/解绑摄像头流（共享 V1 CameraManager 的 MediaStream，不重复开摄像头）。 */
   setVideoSource(stream: MediaStream | null): void {
+    // tick() 每帧都会以同一个 stream 调用：源未变化时直接返回，
+    // 避免每帧重复赋值 srcObject（打断解码）与反复触发 play()。
+    if (this.video.srcObject === stream) return;
     this.video.srcObject = stream;
+    if (stream) {
+      // iOS Safari：srcObject 赋值后 autoplay 偶发不触发，主动踢一次播放（muted+playsinline 免手势）。
+      void this.video.play().catch(() => {
+        // 忽略启动瞬间的 AbortError；'playing' 事件到达前由 hasVideo 守卫兜底
+      });
+    }
+  }
+
+  /**
+   * 空间画布页当前可见的视频元素。
+   * V2.4.4：iOS Safari 对 display:none 的视频不解码（readyState 停留在 HAVE_METADATA、
+   * videoWidth=0），因此 MediaPipe 推理与坐标映射必须使用本可见视频，而不是
+   * 位于隐藏的 view-camera-draw 里的 #cameraVideo（桌面 Chrome 不受此限制）。
+   */
+  get videoElement(): HTMLVideoElement {
+    return this.video;
   }
 
   get hasVideo(): boolean {

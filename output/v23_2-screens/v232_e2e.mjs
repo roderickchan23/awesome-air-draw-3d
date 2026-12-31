@@ -152,6 +152,18 @@ function readRowsSummary() {
 }
 
 const report = { steps: [], downloads: [], exceptions, consoleErrors, shots: [] };
+// V2.4.4：headless 下载偶发迟到（Blob 落盘可能超过 1.5s）→ 轮询等待新文件，最多 6s。
+const waitForNewStl = async (beforeNames, timeoutMs = 6000) => {
+  const deadline = Date.now() + timeoutMs;
+  let files = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
+  while (Date.now() < deadline) {
+    files = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
+    const fresh = files.filter((f) => !beforeNames.includes(f));
+    if (fresh.length > 0) return files;
+    await sleep(250);
+  }
+  return files;
+};
 try {
   const targets = await jsonGet(`http://127.0.0.1:${PORT}/json/list`);
   const pageTarget = targets.find((t) => t.type === 'page');
@@ -308,9 +320,9 @@ try {
   const reportText = await evaluate(`document.getElementById('modelPanelReport')?.textContent?.replace(/\\s+/g, ' ').slice(0, 200)`);
   report.steps.push('打印检查(所选子集): ' + reportText);
   // 导出所选子集
+  const beforeFirst = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
   await click('#btnModelExport');
-  await sleep(1500);
-  let files = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
+  let files = await waitForNewStl(beforeFirst);
   for (const f of files) report.downloads.push({ file: f, ...parseStl(path.join(DOWNLOADS, f)) });
   const checkedRow = rowsSel.find((r) => r.checked);
   report.steps.push(`导出所选 1 个：期望三角形=${checkedRow?.triangles} 实际下载=${JSON.stringify(report.downloads.map((d) => ({ triangles: d.triangles, watertight: d.watertight, size: d.size, boundary: d.boundaryEdges, nonManifold: d.nonManifoldEdges })))}`);
@@ -323,11 +335,10 @@ try {
   const totalExpected = rowsAll.reduce((s, r) => s + (r.triangles ?? 0), 0);
   report.steps.push('全部勾选按钮: ' + btnAll + ' 勾选=' + JSON.stringify(rowsAll.map((r) => r.checked)));
   report.shots.push(await shot('06-model-all-checked.png'));
-  const beforeCount = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl')).length;
+  const beforeSecond = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
   await click('#btnModelExport');
-  await sleep(1500);
-  files = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
-  const newFiles = files.slice(beforeCount);
+  files = await waitForNewStl(beforeSecond);
+  const newFiles = files.filter((f) => !beforeSecond.includes(f));
   for (const f of newFiles) report.downloads.push({ file: f, ...parseStl(path.join(DOWNLOADS, f)) });
   const allExport = report.downloads[report.downloads.length - 1];
   report.steps.push(`导出全部 ${rowsAll.length} 个：期望三角形合计=${totalExpected} 实际=${allExport?.triangles} watertight=${allExport?.watertight} size=${allExport?.size}`);

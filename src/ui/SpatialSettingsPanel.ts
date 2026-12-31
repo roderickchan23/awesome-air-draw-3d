@@ -28,7 +28,7 @@ export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
   radialSegments: 8,
   showOriginalStroke: true,
   showSmoothedStroke: true,
-  backgroundMaskOpacity: 55
+  backgroundMaskOpacity: 30
 };
 
 export type SpatialSettingsAction =
@@ -56,7 +56,7 @@ const TEMPLATE = `
   <button class="btn" data-sa="recenter">坐标系归中</button>
 </div>
 <div class="report-box" id="calibrationReport">未标定</div>
-<label class="field"><span>背景淡化 <b id="bgMaskLabel">55%</b></span><input type="range" min="0" max="80" step="5" data-s="backgroundMaskOpacity" /></label>
+<label class="field"><span>背景淡化 <b id="bgMaskLabel">30%</b></span><input type="range" min="0" max="80" step="5" data-s="backgroundMaskOpacity" /></label>
 <label class="field"><span>管状直径 (mm)</span><input type="number" step="0.2" min="0.5" max="20" data-s="tubeDiameterMm" /></label>
 <label class="field"><span>平滑强度 <b id="spSmoothLabel">35%</b></span><input type="range" min="0" max="100" step="1" data-s="smoothingLevel" /></label>
 <details class="adv-details">

@@ -141,7 +141,10 @@ function makeHand(
 
 class FakeTracker {
   frame: BimanualFrame = { hands: [], stale: false, heldMs: 0, error: false, timestamp: 0 };
-  detectBimanual(_video: HTMLVideoElement, timestampMs: number): BimanualFrame {
+  /** V2.4.4：记录最近一次推理使用的视频元素（验证推理源选择）。 */
+  lastVideo: HTMLVideoElement | null = null;
+  detectBimanual(video: HTMLVideoElement, timestampMs: number): BimanualFrame {
+    this.lastVideo = video;
     return { ...this.frame, timestamp: timestampMs };
   }
 }
@@ -150,6 +153,8 @@ class FakeTracker {
 class FakeOverlay {
   readonly scene = new THREE.Scene();
   readonly camera = camera;
+  /** V2.4.4：模拟 overlay 的可见视频（iOS 修复——推理应优先使用它）。置 null 模拟未提供。 */
+  videoElement: HTMLVideoElement | null = { readyState: 4, videoWidth: 640, videoHeight: 480 } as unknown as HTMLVideoElement;
   previewLinePoints: THREE.Vector3[] | null = null;
   cursorPoint: THREE.Vector3 | null = null;
   brushTip: { x: number; y: number } | null = null;
@@ -384,5 +389,20 @@ describe('V2.4.1 真实 V2Controller.tick() 集成测试', () => {
     const afterRedo = doc.all[0].originalPoints;
     expect(afterRedo.length).toBe(beforeUndo.length);
     for (let i = 0; i < beforeUndo.length; i++) expect(afterRedo[i].distanceTo(beforeUndo[i])).toBeLessThan(1e-9);
+  });
+
+  it('V2.4.4 — 推理视频源：overlay 可见视频优先；未提供时回退 host 视频（iPad 解码修复）', async () => {
+    const rig = await makeReadyRig();
+    const left = makeHand('Left', { x: 100, y: 500 }, false);
+    rig.tick(1000, left, makeHand('Right', { x: 420, y: 250 }, true));
+    // overlay 提供可见视频 → 推理用它（iPad Safari 不解码隐藏的 #cameraVideo）
+    expect(rig.tracker.lastVideo !== null).toBe(true);
+    expect(rig.tracker.lastVideo).toBe(rig.overlay.videoElement);
+
+    // overlay 未提供视频 → 回退到 host 的视频元素（2D 草图路径，该视图可见）
+    rig.overlay.videoElement = null;
+    rig.tick(1016.67, left, makeHand('Right', { x: 424, y: 250 }, true));
+    expect(rig.tracker.lastVideo !== null).toBe(true);
+    expect(rig.tracker.lastVideo === rig.overlay.videoElement).toBe(false);
   });
 });

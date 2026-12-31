@@ -4,6 +4,7 @@ import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 import { expect } from './assertHelpers';
 import { V2Controller, type V2Host } from '../src/v2/V2Controller';
 import { DEFAULT_SETTINGS } from '../src/utils/Constants';
+import { DEFAULT_SPATIAL_SETTINGS } from '../src/ui/SpatialSettingsPanel';
 import type { BimanualFrame, DetectedHand } from '../src/camera/BimanualTypes';
 import type { BimanualState } from '../src/camera/BimanualGestureManager';
 import type { HandTracker } from '../src/camera/HandTracker';
@@ -649,7 +650,8 @@ describe('V2.4.3 诊断输出格式化器', () => {
       leftHand: { detected: false, assigned: true, tracked: false, pinchActive: true, trackingLossDurationMs: 120, pinchNormalizedDistance: 0.31, pinchHandScale: 0.18 },
       rightHand: { detected: false, assigned: false, tracked: false, pinchActive: false, trackingLossDurationMs: -1 },
       identity: { reportedRole: 'Right', reportedConfidence: 0.42, assignedRole: 'Left', overrideReason: 'low-confidence-flip' },
-      axisDrag: { state: 'FROZEN', grabbedAxis: 'x', lastReleaseReason: null }
+      axisDrag: { state: 'FROZEN', grabbedAxis: 'x', lastReleaseReason: null },
+      inferenceVideo: { readyState: 4, videoWidth: 640, videoHeight: 480 }
     };
     const text = formatHandTrackingDebug(snapshot);
     expect(text).toContain('Raw detection: 1');
@@ -657,6 +659,14 @@ describe('V2.4.3 诊断输出格式化器', () => {
     expect(text).toContain('Left: identity=ASSIGNED tracking=LOST pinch=ACTIVE lostMs=120');
     expect(text).toContain('Identity: reported=RIGHT conf=0.42 assigned=LEFT override=low-confidence-flip');
     expect(text).toContain('Axis drag: FROZEN axis=X');
+    // V2.4.4：推理视频解码状态（iPad 上 display:none 视频不解码 → 给出提示）
+    expect(text).toContain('Inference video: readyState=4 size=640×480');
+    const notDecodable = formatHandTrackingDebug({ ...snapshot, inferenceVideo: { readyState: 1, videoWidth: 0, videoHeight: 0 } });
+    expect(notDecodable).toContain('Inference video: readyState=1 size=0×0  ← 未解码（iOS 隐藏视频 / 未播放）');
+  });
+
+  it('V2.4.4 — 蒙版默认降到 30%（55% 太厚导致用户看不见自己）', () => {
+    expect(DEFAULT_SPATIAL_SETTINGS.backgroundMaskOpacity).toBe(30);
   });
 });
 

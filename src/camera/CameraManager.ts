@@ -145,7 +145,19 @@ export class CameraManager {
     this.currentDeviceId = deviceId;
     this.video.srcObject = this.stream;
     this.video.muted = true;
-    await this.video.play();
+    try {
+      await this.video.play();
+    } catch {
+      // V2.4.4：iOS Safari 在 srcObject 刚赋值时可能抛 AbortError；
+      // muted + playsinline 的内联视频随后会自动开始播放，这里最多等 1.5s 确认。
+      await new Promise<void>((resolve) => {
+        if (!this.video.paused || this.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) resolve();
+        else {
+          this.video.addEventListener('playing', () => resolve(), { once: true });
+          setTimeout(resolve, 1500);
+        }
+      });
+    }
     this.setMirror(this.mirror);
     this.resetFps();
   }

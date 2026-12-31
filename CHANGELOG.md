@@ -2,6 +2,14 @@
 
 本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
 
+## V2.4.4 — iPad 相机无反应修复 + 蒙版默认降低
+
+- **iPad/iOS 相机「授权后无反应」**：进入空间画布页时 `view-camera-draw` 被隐藏，MediaPipe 推理输入 `#cameraVideo` 位于其中；iOS Safari 对不可见视频不解码（videoWidth=0）→ 检测永远空帧。修复：推理/测量/映射/绘制统一改用 overlay 可见视频（`videoElement`，回退 host 视频）；`setVideoSource` 增加源变化守卫 + iOS `play()` 踢；`CameraManager.start` 容错 iOS AbortError。`?debugHands=1` 面板新增推理视频解码状态行。
+- **蒙版默认 55% → 30%**（「背景淡化」滑块 0–80% 保留）。
+- E2E harness：下载等待改为轮询（headless Blob 落盘偶发迟到 >1.5s 造成假失败）。
+- 测试 209 → **211/211**；详见 `V2.4.4-iPad相机与蒙版修复.md`。
+
+## V2.4.3 — 连续手部追踪修复 + 清空全部笔画 + 背景淡化遮罩
 ## V2.4.3 — 连续手部追踪修复 + 清空全部笔画 + 背景淡化遮罩
 
 **实机问题**：双手同动 PASS、左手短时旋转 PASS，但**左手连续旋转 FAIL**——手姿态改变后识别中断，用户需反复重新抓取。

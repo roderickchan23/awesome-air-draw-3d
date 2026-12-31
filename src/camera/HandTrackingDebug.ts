@@ -55,6 +55,12 @@ export interface HandTrackingDebug {
     /** 最近一次释放原因（DRAGGING 时为 null）。 */
     lastReleaseReason?: AxisReleaseReason | null;
   };
+  /** V2.4.4：推理输入视频的解码状态（iPad 上 display:none 视频不解码 → videoWidth=0）。 */
+  inferenceVideo?: {
+    readyState: number;
+    videoWidth: number;
+    videoHeight: number;
+  };
 }
 
 const ROLE_LABEL: Record<string, string> = { Left: 'LEFT', Right: 'RIGHT' };
@@ -94,5 +100,13 @@ export function formatHandTrackingDebug(d: HandTrackingDebug): string {
     (d.axisDrag.grabbedAxis ? ` axis=${d.axisDrag.grabbedAxis.toUpperCase()}` : '') +
     (d.axisDrag.lastReleaseReason ? ` lastRelease=${d.axisDrag.lastReleaseReason}` : '')
   );
+  if (d.inferenceVideo) {
+    const v = d.inferenceVideo;
+    const decodable = v.readyState >= 2 && v.videoWidth > 0;
+    lines.push(
+      `Inference video: readyState=${v.readyState} size=${v.videoWidth}×${v.videoHeight}` +
+      (decodable ? '' : '  ← 未解码（iOS 隐藏视频 / 未播放）')
+    );
+  }
   return lines.join('\n');
 }

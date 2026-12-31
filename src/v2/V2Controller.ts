@@ -768,7 +768,11 @@ export class V2Controller {
         state: this.axisGrab.dragState,
         grabbedAxis: this.axisGrab.grabbedAxis ?? undefined,
         lastReleaseReason: this.axisGrab.releaseReason
-      }
+      },
+      inferenceVideo: (() => {
+        const v = this.overlay?.videoElement ?? this.host.getVideo();
+        return { readyState: v.readyState, videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+      })()
     };
   }
 
@@ -1563,7 +1567,12 @@ export class V2Controller {
 
     try {
       const settings = this.host.getSettings();
-      const frame = tracker.detectBimanual(this.host.getVideo(), now, settings.handLossGraceMs);
+      // V2.4.4：推理与映射使用「当前可见」的视频。iOS Safari 对 display:none 的
+      // #cameraVideo（位于隐藏的 V1 视图）不解码 → videoWidth 恒为 0 → 检测永远
+      // 返回空帧。空间页里 overlay 的视频可见且播放同一路 MediaStream，用它做
+      // 推理输入；overlay 未创建（2D 草图路径）时回退到 host 视频（该视图可见）。
+      const inferenceVideo = this.overlay?.videoElement ?? this.host.getVideo();
+      const frame = tracker.detectBimanual(inferenceVideo, now, settings.handLossGraceMs);
       const state = this.bimanual.update(frame);
       this.lastBimanualState = state;
       // V2.4.3 诊断：记录 MediaPipe 原始检测（数量 / 标签 / 置信度 / 手腕位置）。
@@ -1589,7 +1598,7 @@ export class V2Controller {
       // V2.4.1：标定时用与运行时完全相同的函数（归一化图像 landmark + 原始视频像素尺寸）
       // V2.4.2：仅接受来自当前有效右手帧的新测量；右手跟踪丢失时清空瞬态掌宽，
       // 避免「记录参考 / 记录近距」误用上一只手的陈旧数值（已完成的标定不受影响）。
-      const video = this.host.getVideo();
+      const video = inferenceVideo;
       const measured = measurePalmWidthPixels(right.landmarks, video.videoWidth, video.videoHeight);
       if (measured !== null && right.detected) {
         this.lastPalmWidth = measured;
@@ -1613,7 +1622,7 @@ export class V2Controller {
         const overlay = this.overlay;
         if (overlay) {
           // 统一映射随视频分辨率 / 视口尺寸持续刷新
-          overlay.updateMapping(this.host.getVideo().videoWidth, this.host.getVideo().videoHeight);
+          overlay.updateMapping(inferenceVideo.videoWidth, inferenceVideo.videoHeight);
           overlay.setMirrored(settings.mirrorCamera);
           overlay.setCoordinateFrame(this.spatialController.frame.quaternion);
           // 2D 叠加层：骨架 + 双手捏合点光标（这是唯一把左右手状态喂给叠加层的地方）
@@ -1664,7 +1673,7 @@ export class V2Controller {
             const tipScreen = tipNorm && overlay ? overlay.landmarkToScreen(tipNorm.x, tipNorm.y) : null;
             const frame = this.spatialController.frame;
             this.currentAxisMatrix.compose(frame.origin, frame.quaternion, new THREE.Vector3(1, 1, 1));
-            const video = this.host.getVideo();
+            const video = inferenceVideo;
             const drawStatus = this.spatialDrawing.update(right, this.screenAlignedFrame, now, {
               screenTip: tipScreen,
               unprojectAtDepth: overlay
