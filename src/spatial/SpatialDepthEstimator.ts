@@ -73,9 +73,10 @@ export class SpatialDepthEstimator {
   /** STEP 1-3: record the projected palm width (px) at the reference distance. */
   calibrateReference(palmWidth: number, depthMm = 120): void {
     if (!Number.isFinite(palmWidth) || palmWidth <= 1e-5) return;
-    if (!Number.isFinite(depthMm) || depthMm <= 0) return;
+    // V2.4.2：越界深度（例如单位误写成 cm）直接拒绝，不靠夹紧悄悄造出“成功标定”
+    if (!Number.isFinite(depthMm) || depthMm < 20 || depthMm > 500) return;
     this.calibration.referenceWidth = palmWidth;
-    this.calibration.referenceDepthMm = clamp(depthMm, 20, 500);
+    this.calibration.referenceDepthMm = depthMm;
     this.calibration.calibrated = false;
     this.resetFilter();
   }
@@ -83,11 +84,9 @@ export class SpatialDepthEstimator {
   /** STEP 4-5: record the projected palm width at a closer distance to fit sensitivity. */
   calibrateNear(palmWidth: number, depthMm = 60): void {
     if (!Number.isFinite(palmWidth) || palmWidth <= 1e-5) return;
-    if (!Number.isFinite(depthMm) || depthMm <= 0) return;
-    const nearDepth = clamp(depthMm, 10, this.calibration.referenceDepthMm - 10);
-    if (!Number.isFinite(nearDepth) || nearDepth <= 0 || nearDepth >= this.calibration.referenceDepthMm) return;
+    if (!Number.isFinite(depthMm) || depthMm < 10 || depthMm >= this.calibration.referenceDepthMm - 10) return;
     this.calibration.nearWidth = palmWidth;
-    this.calibration.nearDepthMm = nearDepth;
+    this.calibration.nearDepthMm = depthMm;
     this.calibration.calibrated =
       this.calibration.referenceWidth > 0 &&
       this.calibration.nearWidth > this.calibration.referenceWidth;
@@ -95,7 +94,7 @@ export class SpatialDepthEstimator {
   }
 
   /**
-   * 拟合幂指数 p（V2.3.4 修正）。
+   * 拟合幂指数 p（V2.3.4 修正，V2.4.2 用 p≠1 的回归测试复核）。
    *
    * 标定模型：  d = d_ref · (w_ref / w)^p
    * 两个标定点必须同时成立：
@@ -106,8 +105,8 @@ export class SpatialDepthEstimator {
    * 注意：w_near > w_ref（手更近 → 投影更宽），d_near < d_ref，
    * 两个对数同时为负 → p > 0。
    *
-   * V2.3.3 及之前的实现把 p 取了倒数（返回 1/p），导致标定曲线在两个标定点
-   * 都无法复现记录深度（参考点会被算成 d_ref^(1/p) 量级的错误值）。
+   * V2.3.3 及之前的实现把 p 取了倒数（返回 1/p）；当 p ≠ 1 时两个标定点
+   * 都无法复现记录深度。此处直接返回 p，绝不再取倒数。
    */
   private fittedSensitivity(): number {
     const cal = this.calibration;
@@ -157,8 +156,9 @@ export class SpatialDepthEstimator {
     }
     const reference = this.calibration.referenceWidth > 0 ? this.calibration.referenceWidth : palmWidth;
     // depthSensitivity 是用户的“深度增益”：默认 1 时指数即为拟合出的 p，
-    // 两个标定点可以精确复现；区间放宽到 [0.05, 20] 以免夹断合法标定。
-    const exponent = clamp(this.fittedSensitivity() * opt.depthSensitivity, 0.05, 20);
+    // 两个标定点可以精确复现；第二道夹紧只做数值安全护栏，不得夹断
+    // fittedSensitivity() ∈ [0.1,10] × 用户灵敏度 ∈ [0.25,3] 的合法组合 [0.025,30]。
+    const exponent = clamp(this.fittedSensitivity() * opt.depthSensitivity, 0.01, 100);
     const raw = this.calibration.referenceDepthMm * Math.pow(reference / palmWidth, exponent);
     if (!Number.isFinite(raw)) {
       return { depthMm: fallback, clamped: true, approximate: true };

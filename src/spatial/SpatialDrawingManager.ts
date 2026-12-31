@@ -142,9 +142,11 @@ export class SpatialDrawingManager {
     const maxJump = options.maxJumpMm ?? 70;
     let finished: SpatialStroke | null = null;
 
-    // 手离开画面：笔尖必须立刻消失，不能把上一次的位置留在原地。
+    // 手离开画面：笔尖必须立刻消失，不能把上一次的位置留在原地；
+    // 同时重置深度滤波与“上一帧深度”，避免下一只手/重新捕获时复用陈旧深度（V2.4.2）。
     if (!right || !right.detected) {
       this.clearTip();
+      this.depthEstimator.resetFilter();
       if (this.drawing && !right?.pinch.trackingLost) {
         finished = this.finishStroke();
       }
@@ -284,6 +286,8 @@ export class SpatialDrawingManager {
     this.tipScreen = null;
     this.depthMm = null;
     this.outOfBounds = false;
+    // 跟踪丢失：同时清空深度滤波历史，返回后按全新观测处理（V2.4.2）
+    this.depthFilter.reset();
   }
 
   private status(finished: SpatialStroke | null, intersectionInvalid = false): SpatialDrawingStatus {

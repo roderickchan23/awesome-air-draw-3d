@@ -175,6 +175,8 @@ export class AxisGrabController {
   private hover: FrameAxis | null = null;
   /** 跟踪中断的起始时刻（秒）；null 表示当前没有中断。 */
   private interruptedSinceSec: number | null = null;
+  /** 最近一次 update() 的时间戳（秒），供归中重建基准时使用。 */
+  private lastTimeSec = 0;
 
   constructor(config: Partial<AxisGrabConfig> = {}) {
     this.cfg = { ...DEFAULT_AXIS_GRAB_CONFIG, ...config };
@@ -213,6 +215,32 @@ export class AxisGrabController {
     this.dragFilter.reset();
   }
 
+  /**
+   * V2.4.2：坐标系归中 / 重置后重建拖动基准。
+   *
+   * 归中会把视觉坐标系瞬间转回初始姿态；若继续沿用归中前的球面参考方向 `dir`，
+   * 下一帧（或松手时）会产生一次与视觉状态不一致的旋转跳变。这里保留已抓住的轴，
+   * 用当前捏合点在新坐标系下重新锚定虚拟球方向与拖动滤波，本帧不产生 delta。
+   * 若当前没有可用的捏合点，则清除 dir，使下一帧 update() 安全释放且不产生旋转。
+   */
+  rebaseDragReference(
+    origin: ScreenPoint | null,
+    mid: ScreenPoint | null,
+    timeSec = this.lastTimeSec
+  ): void {
+    if (!this.grabbed || !origin || !mid) {
+      this.dir = null;
+      this.interruptedSinceSec = null;
+      this.dragFilter.reset();
+      return;
+    }
+    this.ballRadiusPx = Math.max(dist2D(mid, origin), this.cfg.minBallRadiusPx);
+    this.dir = virtualBallDirection(mid, origin, this.ballRadiusPx);
+    this.interruptedSinceSec = null;
+    this.dragFilter.reset();
+    this.dragFilter.filter(mid.x, mid.y, timeSec);
+  }
+
   update(input: AxisGrabInput): AxisGrabResult {
     const result: AxisGrabResult = {
       hoverAxis: null,
@@ -222,6 +250,7 @@ export class AxisGrabController {
       justReleased: false
     };
     const timeSec = input.timeSec ?? (this.clockSec += 1 / 60);
+    this.lastTimeSec = timeSec;
 
     const hasBoth = input.thumb !== null && input.index !== null;
     const mid: ScreenPoint | null = hasBoth

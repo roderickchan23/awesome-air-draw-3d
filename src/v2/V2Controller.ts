@@ -148,6 +148,8 @@ export class V2Controller {
   /** 上次同步工作区边界盒的尺寸指纹（避免每帧重建 Box3Helper）。 */
   private lastWorkspaceBoxKey = '';
   private lastPalmWidth = 0;
+  /** 最近一帧的双手状态（供归中事件重建抓轴基准；不替代每帧状态更新）。 */
+  private lastBimanualState: BimanualState | null = null;
   private lastUiUpdate = 0;
   private disposed = false;
 
@@ -1018,6 +1020,16 @@ export class V2Controller {
     ));
   }
 
+  /**
+   * V2.4.2：右手跟踪丢失时清空瞬态掌宽测量，并要求重新捕获后提供新的有效观测。
+   * 只清瞬态状态，不动已完成的深度标定（calibration 是持久状态）。
+   */
+  private onRightTrackingLost(): void {
+    if (this.lastPalmWidth <= 0) return;
+    this.lastPalmWidth = 0;
+    this.spatialSettingsPanel.setCalibration(this.spatialDrawing.depthEstimator.state, 0);
+  }
+
   private onSpatialSettingsAction(action: SpatialSettingsAction): void {
     switch (action) {
       case 'calibrateReference':
@@ -1056,12 +1068,40 @@ export class V2Controller {
             this.rebuildOrientedModel();
           }
         }
+        // V2.4.2：归中与抓轴拖动同步（见 syncAxisGrabAfterRecenter）
+        this.syncAxisGrabAfterRecenter();
         this.overlay?.setCoordinateFrame(this.spatialController.frame.quaternion);
         this.spatialPreview?.setCoordinateFrame(this.spatialController.frame.quaternion);
         this.notify('坐标系已归中', 'info', '恢复初始 XYZ 方向，已画内容随坐标系一起回到初始方位。');
         break;
       }
     }
+  }
+
+  /**
+   * V2.4.2：坐标系归中时同步抓轴拖动状态。
+   *
+   * 归中已把视觉坐标系转回初始姿态，并把已完成笔画一次性逆向旋转 `inv`；
+   * 但 `frameDragDelta` 仍保存着归中前累计的拖动旋转，若不清空，松手时
+   * `commitFrameRotation()` 会把这段旋转再烘焙一次（二次旋转跳变）。
+   * 同时把 AxisGrabController 的虚拟球参考方向按当前捏合点重新锚定，
+   * 保证下一帧继续拖动或重新起抓都不会跳变。
+   */
+  private syncAxisGrabAfterRecenter(): void {
+    const dragging = this.axisGrab.grabbedAxis !== null || 1 - Math.abs(this.frameDragDelta.w) > 1e-9;
+    if (!dragging) return;
+    this.frameDragDelta.identity();
+    this.dragCreatedRotations.clear();
+    const overlay = this.overlay;
+    const origin = overlay?.worldToScreen(new THREE.Vector3(0, 0, 0)) ?? null;
+    const left = this.lastBimanualState?.left ?? null;
+    let mid: { x: number; y: number } | null = null;
+    if (origin && left && left.detected && left.landmarks && left.landmarks.length > 8) {
+      const thumb = overlay!.landmarkToScreen(left.landmarks[4].x, left.landmarks[4].y);
+      const index = overlay!.landmarkToScreen(left.landmarks[8].x, left.landmarks[8].y);
+      mid = { x: (thumb.x + index.x) / 2, y: (thumb.y + index.y) / 2 };
+    }
+    this.axisGrab.rebaseDragReference(origin, mid, (this.lastBimanualState?.timestamp ?? 0) / 1000);
   }
 
   private onModelPanelAction(action: ModelPanelAction): void {
@@ -1136,6 +1176,7 @@ export class V2Controller {
     if (!this.captureActive) return;
     this.captureActive = false;
     this.bimanual.reset();
+    this.lastBimanualState = null;
     this.spatialDrawing.finishStroke();
     // 若正抓到一半轴：先把这一段的旋转烘焙进笔画与模型，避免视觉位置与文档不一致
     if (1 - Math.abs(this.frameDragDelta.w) > 1e-9) this.commitFrameRotation();
@@ -1148,6 +1189,7 @@ export class V2Controller {
     this.overlay?.setBrushTip(null);
     this.overlay?.setHandStates(null, null);
     this.overlay?.setAxisHighlight(null, false);
+    this.onRightTrackingLost();
     this.notify('双手识别已结束', 'info', '已保留坐标系方位与已绘制内容。');
   }
 
@@ -1358,6 +1400,7 @@ export class V2Controller {
       const settings = this.host.getSettings();
       const frame = tracker.detectBimanual(this.host.getVideo(), now, settings.handLossGraceMs);
       const state = this.bimanual.update(frame);
+      this.lastBimanualState = state;
       if (frame.error) {
         this.notify('手部识别帧异常', 'warning', '已保持当前模型与坐标系；可切换 CPU 后端或降低分辨率。', 4000);
       }
@@ -1372,10 +1415,14 @@ export class V2Controller {
         ? { ...this.spatialController.frame.status, detected: left.detected, controlActive: false }
         : this.spatialController.update(left, now);
       // V2.4.1：标定时用与运行时完全相同的函数（归一化图像 landmark + 原始视频像素尺寸）
+      // V2.4.2：仅接受来自当前有效右手帧的新测量；右手跟踪丢失时清空瞬态掌宽，
+      // 避免「记录参考 / 记录近距」误用上一只手的陈旧数值（已完成的标定不受影响）。
       const video = this.host.getVideo();
       const measured = measurePalmWidthPixels(right.landmarks, video.videoWidth, video.videoHeight);
-      if (measured !== null) {
+      if (measured !== null && right.detected) {
         this.lastPalmWidth = measured;
+      } else if (this.lastPalmWidth > 0) {
+        this.onRightTrackingLost();
       }
 
       if (this.mode === 'spatial') {

@@ -2,6 +2,22 @@
 
 本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
 
+## V2.4.2 — 深度标定复核、跟踪丢失掌宽清理与归中同步
+
+**目标**：针对性修复三项确认问题，保留 V2.4.1 刚体变换架构，不做无关重构。
+
+- **深度标定指数复核（Issue 1 & 2）**：
+  - 核查结果：当前代码 `SpatialDepthEstimator.fittedSensitivity()` 已直接返回 `p = ln(d_near/d_ref)/ln(w_ref/w_near)`（V2.3.4 已移除 `1/p` 取反）；本轮用 `p≠1` 的真实 `estimate()` 管线测试复核，并放宽 `estimate()` 第二道夹紧 `[0.05,20]` → `[0.01,100]`，避免截断 `p × depthSensitivity` 合法组合 `[0.025,30]`。
+  - 越界深度不再悄悄夹紧成「成功标定」：`calibrateReference` 拒绝 `<20` 或 `>500` mm，`calibrateNear` 拒绝 `<10` 或 `≥ref-10` mm。
+  - 新增回归用例：Case A p=2（150px → 53.3333 mm）、Case B p=0.5（97.9796 mm）、Case C p=1（80.0000 mm）、非法标定/错误单位/极端指数。
+- **跟踪丢失不复用陈旧掌宽（Issue 3）**：
+  - `V2Controller.tick()` 只接受来自当前有效右手帧的新掌宽；右手丢失或测量无效时 `onRightTrackingLost()` 清空 `lastPalmWidth` 并同步 UI，已完成标定（持久状态）保留。
+  - `SpatialDrawingManager` 在手丢失帧清空 `depthFilter` 与 `depthEstimator.resetFilter()`，返回后按全新观测处理；左右手独立。
+- **归中与抓轴拖动同步（Issue 4）**：
+  - `AxisGrabController.rebaseDragReference()` 按当前捏合点重建虚拟球参考方向与滤波；`V2Controller.syncAxisGrabAfterRecenter()` 在归中时清空 `frameDragDelta` / `dragCreatedRotations` 并重新锚定拖动基准，避免松手二次旋转与下一帧跳变。
+- **测试**：新增 `tests/V242Regression.test.ts`（10 项，含真实 `V2Controller.tick()` 集成）；`npm test` 184 → **194 / 194 PASS**（42 suites）；`tsc --noEmit` 0 错；`npm run build` PASS；fake camera 浏览器 E2E PASS（0 异常 / 3876 三角形 Watertight）。
+- 报告：`V2.4.2-深度标定与跟踪归中修复.md`。**NOT YET INDEPENDENTLY AUDITED**；真实摄像头未测试。
+
 ## V2.4.1 — 活动笔画刚体坐标变换 + 深度测量修复
 
 - **活动笔画刚体坐标变换（替代 V2.4 的运动平面模型）**：

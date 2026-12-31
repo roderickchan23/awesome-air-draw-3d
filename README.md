@@ -1,4 +1,4 @@
-# AirDraw 3D — 双手空间绘画与三维实体建模（V2.4.1）
+# AirDraw 3D — 双手空间绘画与三维实体建模（V2.4.2）
 
 基于手势识别的浏览器端空间绘画与三维实体生成工具。左手抓取坐标轴在三维空间中旋转坐标系，右手捏合在空间中绘制具有近似深度的三维轨迹；2D 平面模式可锁定当前坐标系 XY 平面绘制闭合轮廓并自动拉伸成实体。所有识别、几何建模与导出均在本地浏览器完成，无后端、无登录、无付费 API，摄像头画面不上传。
 
@@ -45,6 +45,7 @@ npm test        # node:test + tsx 单元测试
 3. 拖动时手指在屏幕任意方向移动 → 球面方向随之改变 → 三轴像被握住一样**立体转动**（Y / Z 轴可扳向/扳离镜头，不再只在屏幕平面内绕圈）；单帧限速 35°、死区 0.15°、抓取帧不跳变；原点锁定、三轴保持正交。
 4. 松开即提交为一条可撤销的旋转命令，已画笔画、模型与 2D 草图平面一起跟随；「坐标系归中」可复位。
 5. **跟踪中断保护（V2.3.4）**：左手关键点短暂丢失（仍在 350ms 宽限期内）时，**不会**立刻松手——已抓住的轴与已产生的旋转都会保留，旋转被冻结（画面不跳动）；同一只手重新出现后以新的捏合点重置拖动参考（无跳变）并继续跟手；只有宽限期到期或用户真正松开捏合才释放。
+6. **归中同步（V2.4.2）**：抓轴拖动过程中点「坐标系归中」时，会同步清空待提交的拖动累计旋转 `frameDragDelta` 并按当前捏合点重建虚拟球拖动基准；因此松手不会二次旋转，下一帧/下一次拖动也不会跳变。
 
 ### 2.3 右手：绘制
 
@@ -66,7 +67,7 @@ npm test        # node:test + tsx 单元测试
   d = d_ref · (w_ref / w)^p        p = ln(d_near/d_ref) / ln(w_ref/w_near)
   ```
 
-  两个标定点都能被精确复现（V2.3.4 修正：此前指数被取倒数，近点会系统性偏大，最高 +180%）；指数区间 `[0.1, 10]`，退化标定（两点宽度相同、顺序记反、非有限值）自动退化为中性幂 1。**V2.4.1 修正**：掌宽统一由 `measurePalmWidthPixels` 从**归一化图像 landmark[5]/[17] 与原始视频像素尺寸**测量（标定与运行时同函数），不再使用距离无关的 `worldLandmarks`；并禁用不可靠的 `facingFactor` 朝向修正（此前仅在运行时修正导致手掌倾斜时深度漂移）。可调整工作空间宽 / 高 / 深、近远边界、深度灵敏度（用户增益，默认 1）、管状直径（默认 2.0 mm）与平滑强度。
+  两个标定点都能被精确复现（V2.3.4 修正：此前指数被取倒数，近点会系统性偏大，最高 +180%；V2.4.2 以 p=2 / 0.5 / 1 三组回归测试复核）；指数区间 `[0.1, 10]`，越界深度直接拒绝（不再悄悄夹紧成「成功标定」），退化标定（两点宽度相同、顺序记反、非有限值）自动退化为中性幂 1。**V2.4.1 修正**：掌宽统一由 `measurePalmWidthPixels` 从**归一化图像 landmark[5]/[17] 与原始视频像素尺寸**测量（标定与运行时同函数），不再使用距离无关的 `worldLandmarks`；并禁用不可靠的 `facingFactor` 朝向修正（此前仅在运行时修正导致手掌倾斜时深度漂移）。**V2.4.2 修正**：右手跟踪丢失时清空瞬态掌宽与深度滤波历史，不使用旧值参与「记录参考 / 记录近距」，但保留已完成的标定；左右手状态独立。可调整工作空间宽 / 高 / 深、近远边界、深度灵敏度（用户增益，默认 1）、管状直径（默认 2.0 mm）与平滑强度。
 - **笔画几何**：
   - 硬拐角保护：1 mm 弧长密集折线上的**双带直线拟合拐角检测**（近带 [2, 9] mm、远带 [9, 15] mm 饱和比 ≥ 0.62、±2 mm 间隙集中度 ≥ 0.48、两线交点作顶点、NMS 6 mm）→ 以拐角切段分别做**保角自适应平滑**（拐角两侧各切 3 mm，顶点精确保留）→ 3 mm 重采样；无拐角笔段才整段自适应平滑 + RDP 简化。60° / 90° / 140° 拐角平滑后仍保持 ~55~68° / 85~96° / 134~145°，顶点偏离 < 1.2 mm。
   - 圆弧不被拉弯：屏幕滤波改用**各向同性 One-Euro**（x/y 共用 cutoff 与 alpha，旋转不变）；代价是与运动垂直方向的残留抖动约 1.8 px（原始 ±2.4 px）。
@@ -124,7 +125,10 @@ npm test        # node:test + tsx 单元测试
 |---|---|---|
 | `npx tsc --noEmit` | **PASS** | 0 错误 |
 | `npm run build` | **PASS** | `tsc --noEmit` + `vite build`，90 modules |
-| `npm test` | **PASS** | **184 / 184**（39 suites；V2.4 的 164 项全部保留 + 新增 20 项） |
+| `npm test` | **PASS** | **194 / 194**（42 suites；V2.4.1 的 184 项全部保留 + 新增 10 项） |
+| 深度指数 p≠1 回归（V2.4.2） | **PASS** | Case A p=2 → 150px 实测 53.3333 mm；Case B p=0.5 → 97.9796 mm；Case C p=1 → 80.0000 mm；两标定点复现 <0.05 mm；第二道夹紧不截断合法 `p × depthSensitivity`；零/负/NaN/Infinity/相同宽度/错误单位/极端指数均有限且不伪造标定成功 |
+| 跟踪丢失掌宽清理（V2.4.2） | **PASS** | 真实 `V2Controller.tick()`：100px → 105px → 右手消失 2 帧（瞬态掌宽归零、拒绝标定且已完成标定保留）→ 160px 返回；左手丢失而右手跟踪不断时不清空；管理器丢失帧重置深度滤波，返回后与干净会话一致 |
+| 归中同步（V2.4.2） | **PASS** | 真实 `V2Controller.tick()`：抓轴旋转 → 保持捏合归中 → 继续持有 → 松手 → 新拖动；已完成笔画仅变换一次、松手无二次旋转、新拖动首帧无跳变；归中后立即松手变体同样通过 |
 | 活动笔画刚体坐标变换（V2.4.1） | **PASS** | 右手单独移动、X/Y/Z 各旋转 90°、双手同时移动均与独立参考误差 <1e-6 mm；静止 100 帧 0 漂移；左手释放后继续绘制无跳变；坐标系归中触发分段转场；撤销/重做精确还原 |
 | 真实 V2Controller.tick() 集成（V2.4.1） | **PASS** | 5 项集成测试执行真实 `V2Controller.tick()` + `updateAxisGrab` + `spatialDrawing.update` + 预览/光标：Mode A / B（真实抓轴）/ C / X·Y·Z 旋转 / 左手释放与笔画提交撤销重做；采样与独立参考误差 <1e-6 mm |
 | 深度估算（V2.4.1） | **PASS** | 归一化图像 landmark[5]/[17] + 原始视频像素尺寸；120/60/240mm 深度误差 <1mm；同距离不同朝向深度一致；缺失 worldLandmarks 正常；非法图像 landmark/视频尺寸/标定输入被拒绝；无 NaN/Infinity |
@@ -144,6 +148,8 @@ npm test        # node:test + tsx 单元测试
 
 CDP 端到端实测（fake camera，`output/v23_2-screens/`，0 JS 异常 / 0 console error）：2D 平面闭合轮廓 → 132 三角形 Watertight；3D 波浪曲线 → 2416 三角形；3D 90° 拐角笔画 → 1328 三角形 Watertight；模型视图 3 个模型、勾选子集导出、打印检查 PASS、全选导出 3876 三角形 Watertight。
 
+> **V2.4.2 状态**：实现完成，**NOT YET INDEPENDENTLY AUDITED**；全部结论来自单测、真实控制器合成帧集成测试与 fake camera 端到端，真实摄像头未测试。
+
 ---
 
 ## 5. 已知限制
@@ -162,10 +168,16 @@ CDP 端到端实测（fake camera，`output/v23_2-screens/`，0 JS 异常 / 0 co
 
 ## 6. 版本与变更记录
 
-完整变更历史见 [`CHANGELOG.md`](./CHANGELOG.md)（V2.1 → V2.4.1）；每个版本的详细交付报告见仓库根目录 `V2.*.md`。
+完整变更历史见 [`CHANGELOG.md`](./CHANGELOG.md)（V2.1 → V2.4.2）；每个版本的详细交付报告见仓库根目录 `V2.*.md`。
+
+### GitHub Pages 部署
+
+- 在线地址：<https://roderickchan23.github.io/awesome-air-draw-3d/>
+- 发布来源：GitHub Actions（`.github/workflows/pages.yml`），默认分支 `main` 推送或手动触发 `Run workflow` 时执行 `npm ci` → `npm test` → `npm run build` → 上传 `dist` 并部署。
+- Vite `base` 已设为 `/awesome-air-draw-3d/`；MediaPipe 模型与 WASM 位于 `public/` 并随 `dist/` 一起发布，运行时按 `document.baseURI` 解析，无需 CDN。
 
 ## 7. Git 状态（交付时）
 
 - Branch：`main`；Remote：`origin https://github.com/roderickchan23/awesome-air-draw-3d.git`
-- 最近提交：`62f13e2 V2.4`（V2.4 已由用户提交）。
-- 当前工作区未提交：V2.4.1（`PalmOrientation.ts`、`SpatialDepthEstimator.ts`、`SpatialDrawingManager.ts`、`CameraOverlayWorkspace.ts`、`V2Controller.ts` 改动 + `tests/V241DualHandAndDepth.test.ts`、`tests/V241ControllerIntegration.test.ts`），以及 `README.md`、`CHANGELOG.md`、V2.4.1 报告与 `output/v241-check/`。提交与推送由用户自行完成。
+- 最近提交：`63e1eec V2.4.1`（V2.4.1 已由用户提交）。
+- 当前工作区未提交（V2.4.2）：`src/spatial/SpatialDepthEstimator.ts`、`src/spatial/SpatialDrawingManager.ts`、`src/spatial/AxisGrabController.ts`、`src/v2/V2Controller.ts`、`tests/V242Regression.test.ts`、`README.md`、`CHANGELOG.md`、`V2.4.2-深度标定与跟踪归中修复.md`。提交与推送由用户自行完成。
