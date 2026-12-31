@@ -2,6 +2,21 @@
 
 本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
 
+## V2.4.1 — 活动笔画刚体坐标变换 + 深度测量修复
+
+- **活动笔画刚体坐标变换（替代 V2.4 的运动平面模型）**：
+  - `M_start` 在笔画开始时捕获一次；每帧 `D_axis = M_current · inverse(M_start)`，`P_draw = D_axis · P_hand`。
+  - X / Y / Z 任一轴旋转都会产生完整 3D 位移（不再限制在单条相机射线上）；不重复变换已采样点；坐标系归中超过 40°/帧时触发笔画分段转场。
+  - `SpatialDrawingManager` 新增 `axisMatrix` / `videoWidth` / `videoHeight` / `maxAxisStepDeg` 选项；保留 V2.4 的 `unprojectOnFramePlane` 以向后兼容。
+- **双光标显示**：物理指尖标记（2D 白点 `setBrushTip`）与虚拟绘制光标（3D 球体 `setCursor(P_draw)` + 2D 投影环）分离；两者分离时以绿色虚线连接。
+- **深度测量修复**：
+  - 新增 `measurePalmWidthPixels`（归一化图像 landmark[5]/[17] + **原始视频像素尺寸**），标定与运行时统一使用；不再使用距离无关的 `worldLandmarks`。
+  - 禁用不可靠的 `facingFactor` 朝向修正（此前仅运行时修正，导致手掌倾斜时同一距离的深度漂移到 `(1/f)^p` 倍）；保留 `estimate` 签名兼容。
+  - 补全零宽 / 缺失 landmark / 无效视频尺寸 / 非有限标定深度的校验。
+- **真实控制器集成测试**：`V2Controller` 构造函数新增可选 `overlayFactory` 依赖注入（生产环境为 undefined）；`tests/V241ControllerIntegration.test.ts` 执行真实 `V2Controller.tick()` 验证 Mode A / B / C、X·Y·Z 旋转、左手释放与撤销重做。
+- **测试**：新增 `tests/V241DualHandAndDepth.test.ts`（15 项）与 `tests/V241ControllerIntegration.test.ts`（5 项）；`npm test` 164 → **184 / 184 PASS**（39 suites）。
+- 报告：`V2.4.1-双手刚体变换与深度修复.md`；独立验证见 `V2.4.1-独立技术审计报告.md`。
+
 ## V2.4 — 双手耦合空间绘制（Dual-Hand Coupled Spatial Drawing）
 
 - **3D 绘制的深度平面改为附着在坐标系上**（`src/spatial/FrameDepthPlane.ts` 新增）：

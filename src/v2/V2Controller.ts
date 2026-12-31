@@ -5,7 +5,7 @@ import type { SkeletonRenderer } from '../camera/SkeletonRenderer';
 import { BimanualGestureManager, type BimanualState } from '../camera/BimanualGestureManager';
 import { NO_HAND_STATE, pinchTip } from '../camera/GestureDetector';
 import { IsotropicOneEuroFilter2D } from '../geometry/OneEuroFilter';
-import { palmWidth } from '../spatial/PalmOrientation';
+import { measurePalmWidthPixels } from '../spatial/PalmOrientation';
 import { SpatialController, type SpatialControllerStatus } from '../spatial/SpatialController';
 import { SpatialDrawingManager } from '../spatial/SpatialDrawingManager';
 import { CoordinateFrame, FRAME_GIZMO_SIZE, type FrameAxis } from '../spatial/CoordinateFrame';
@@ -27,7 +27,6 @@ import { ObjectPropertiesPanel, type ObjectPropertyAction } from '../ui/ObjectPr
 import { SpatialStrokeDocument, type StrokeRecord } from '../spatial/SpatialStrokeDocument';
 import { SpatialStrokeSelection } from '../spatial/SpatialStrokeSelection';
 import { SpatialStrokeEditor } from '../spatial/SpatialStrokeEditor';
-import { FramePlaneFollower, drawPointOnFramePlane } from '../spatial/FrameDepthPlane';
 import { smoothSpatialStroke } from '../spatial/SpatialSmoothing';
 import { downloadStl, generateStlFilename, type StlGroupExportResult } from '../export/STLExporterManager';
 import type { AppSettings, Point2D } from '../utils/Constants';
@@ -114,11 +113,12 @@ export class V2Controller {
   /** 自由 3D 绘图使用的“屏幕对齐”恒等坐标系（世界 = 相机平面坐标，保证笔画对齐指尖）。 */
   private readonly screenAlignedFrame = new CoordinateFrame();
   /**
-   * V2.4 双手耦合：绘图平面姿态跟随器。
-   * 3D 自由绘制的深度平面附着在当前坐标系上（随左手旋转），这里限制每帧最大跟随角速度，
-   * 避免抓轴瞬间 / 快速转动造成笔尖世界坐标跳变或断笔。
+   * V2.4.1 活动笔画刚体变换：当前坐标系矩阵 M_current（原点 + 姿态，世界空间）。
+   * 在 tick() 中于 updateAxisGrab 之后读取，保证与同一帧的手部状态同步。
    */
-  private readonly planeFollower = new FramePlaneFollower(18);
+  private readonly currentAxisMatrix = new THREE.Matrix4();
+  /** 可选依赖注入：仅供集成测试注入无 WebGL 的叠加层替身，生产环境为 undefined。 */
+  private readonly overlayFactory?: () => CameraOverlayWorkspace;
   /**
    * V2.4：一次抓轴拖动期间才完成的笔画，记录「完成时刻已累计的旋转」。
    * 提交（松手）时这些笔画只接受「完成之后」的那部分旋转，避免重复变换。
@@ -151,7 +151,8 @@ export class V2Controller {
   private lastUiUpdate = 0;
   private disposed = false;
 
-  constructor(private readonly host: V2Host) {
+  constructor(private readonly host: V2Host, options: { overlayFactory?: () => CameraOverlayWorkspace } = {}) {
+    this.overlayFactory = options.overlayFactory;
     const settings = host.getSettings();
     this.bimanual = new BimanualGestureManager({
       pinch: {
@@ -275,7 +276,6 @@ export class V2Controller {
     this.axisGrab.reset();
     this.frameDragDelta.identity();
     this.dragCreatedRotations.clear();
-    this.planeFollower.reset();
     this.planeTipScreen = null;
     this.planeTipFilter.reset();
     this.overlay?.setAxisHighlight(null, false);
@@ -360,11 +360,13 @@ export class V2Controller {
   private ensureOverlay(): CameraOverlayWorkspace {
     if (this.overlay) return this.overlay;
     const container = byId('spatialViewport');
-    this.overlay = new CameraOverlayWorkspace(container, {
-      workspaceWidthMm: this.spatialSettings.workspaceWidthMm,
-      workspaceHeightMm: this.spatialSettings.workspaceHeightMm,
-      workspaceDepthMm: this.spatialSettings.workspaceDepthMm
-    });
+    this.overlay = this.overlayFactory
+      ? this.overlayFactory()
+      : new CameraOverlayWorkspace(container, {
+          workspaceWidthMm: this.spatialSettings.workspaceWidthMm,
+          workspaceHeightMm: this.spatialSettings.workspaceHeightMm,
+          workspaceDepthMm: this.spatialSettings.workspaceDepthMm
+        });
     this.lastWorkspaceBoxKey = '';
     this.overlay.setWorkspaceBounds(new THREE.Vector3(
       this.overlay.visibleWidthAtZ0(),
@@ -374,7 +376,7 @@ export class V2Controller {
     this.overlay.setCoordinateFrame(this.spatialController.frame.quaternion);
     this.overlay.setMirrored(this.host.getSettings().mirrorCamera);
     this.strokeEditor = new SpatialStrokeEditor(this.overlay.scene, this.strokeDoc);
-    if (import.meta.env.DEV) {
+    if (import.meta.env?.DEV) {
       // 仅开发模式：给端到端脚本提供叠加层/控制器句柄（生产构建会被摇掉）
       (window as unknown as { __airDrawDebug?: unknown }).__airDrawDebug = {
         overlay: this.overlay,
@@ -1140,7 +1142,6 @@ export class V2Controller {
     this.axisGrab.reset();
     this.frameDragDelta.identity();
     this.dragCreatedRotations.clear();
-    this.planeFollower.reset();
     this.toolbar.setCaptureState(false);
     this.overlay?.setPreviewLine(null);
     this.overlay?.setCursor(null);
@@ -1370,9 +1371,11 @@ export class V2Controller {
       let controllerStatus: SpatialControllerStatus = this.mode === 'spatial'
         ? { ...this.spatialController.frame.status, detected: left.detected, controlActive: false }
         : this.spatialController.update(left, now);
-      const currentPalm = right.landmarks ?? right.worldLandmarks;
-      if (currentPalm) {
-        this.lastPalmWidth = palmWidth(currentPalm, cm.aspectRatio);
+      // V2.4.1：标定时用与运行时完全相同的函数（归一化图像 landmark + 原始视频像素尺寸）
+      const video = this.host.getVideo();
+      const measured = measurePalmWidthPixels(right.landmarks, video.videoWidth, video.videoHeight);
+      if (measured !== null) {
+        this.lastPalmWidth = measured;
       }
 
       if (this.mode === 'spatial') {
@@ -1428,31 +1431,31 @@ export class V2Controller {
 
         if (this.activeTool === 'draw') {
           if (this.drawConstraint === 'free') {
-            // 自由 3D 笔画（V2.4 双手耦合）：笔尖 = 拇指+食指中点；
-            // 屏幕位置与深度各自平滑后，相机射线与「附着在当前坐标系上的深度平面」求交。
-            //  → 右手动 → 笔尖动；左手转动坐标系 → 平面移动 → 笔尖同样在世界中移动（Mode B）；
-            //  → 两者同时动 → 轨迹同时包含两种变换（Mode C）；
-            //  → 世界点投影回屏幕严格等于笔尖像素（光标始终贴住指尖）。
+            // 自由 3D 笔画（V2.4.1 活动笔画刚体坐标变换）：
+            //  1) 上一步 updateAxisGrab 已更新当前坐标系 → 先读取 M_current；
+            //  2) 右手屏幕笔尖 + 深度 → 全局基础世界点 P_hand（相机射线 ∩ 全局深度平面）；
+            //  3) 笔画开始时捕获 M_start；每帧计算 D_axis = M_current · inverse(M_start)；
+            //  4) P_draw = D_axis · P_hand → 作为采样点与虚拟绘制光标（不强迫回到相机射线）。
+            //  → 右手动 / 左手绕 X、Y、Z 任一轴转动 / 两者同时动 都会产生完整的 3D 轨迹。
             const tipNorm = right.detected ? pinchTip(right.landmarks) : null;
             const tipScreen = tipNorm && overlay ? overlay.landmarkToScreen(tipNorm.x, tipNorm.y) : null;
-            const framePose = this.planeFollower.follow({
-              quaternion: this.spatialController.frame.quaternion,
-              origin: this.spatialController.frame.origin
-            });
+            const frame = this.spatialController.frame;
+            this.currentAxisMatrix.compose(frame.origin, frame.quaternion, new THREE.Vector3(1, 1, 1));
+            const video = this.host.getVideo();
             const drawStatus = this.spatialDrawing.update(right, this.screenAlignedFrame, now, {
               screenTip: tipScreen,
-              unprojectOnFramePlane: overlay
-                ? (s, depthLocal) => drawPointOnFramePlane(s, framePose, depthLocal, (p) => {
-                    const ray = overlay.rayFromScreen(p.x, p.y).ray;
-                    return { origin: ray.origin.clone(), direction: ray.direction.clone() };
-                  }, { maxDistance: 4000 })
+              unprojectAtDepth: overlay
+                ? (s, z) => overlay.unprojectScreenAtZ(s.x, s.y, z)
                 : undefined,
-              // 坐标系转动会带动笔尖，采样阈值保持不变；跳变上限放宽到 120mm 避免快速转动误判断笔
+              axisMatrix: this.currentAxisMatrix,
+              videoWidth: video.videoWidth,
+              videoHeight: video.videoHeight,
+              // 坐标系带动笔尖，采样的世界跳变上限放宽到 120mm 避免快速转动误判断笔
               maxJumpMm: 120
             });
-            // 画笔白点由 2D 叠加层按屏幕坐标绘制（始终在最上层、贴住双指交汇处）
-            overlay?.setCursor(null);
+            // 物理指尖标记（2D 屏幕白点）与虚拟绘制光标（3D 世界点 P_draw）分离显示
             overlay?.setBrushTip(drawStatus.tipScreen);
+            overlay?.setCursor(drawStatus.tipWorld);
             overlay?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
             overlay?.setCursorState(drawStatus.drawing ? 'drawing' : 'idle');
             if (drawStatus.strokeFinished) {

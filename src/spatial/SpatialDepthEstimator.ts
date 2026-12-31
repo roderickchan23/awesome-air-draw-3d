@@ -70,20 +70,24 @@ export class SpatialDepthEstimator {
     this.lastDepth = null;
   }
 
-  /** STEP 1-3: record the palm width at the reference distance. */
+  /** STEP 1-3: record the projected palm width (px) at the reference distance. */
   calibrateReference(palmWidth: number, depthMm = 120): void {
-    if (!Number.isFinite(palmWidth) || palmWidth <= 0) return;
+    if (!Number.isFinite(palmWidth) || palmWidth <= 1e-5) return;
+    if (!Number.isFinite(depthMm) || depthMm <= 0) return;
     this.calibration.referenceWidth = palmWidth;
     this.calibration.referenceDepthMm = clamp(depthMm, 20, 500);
     this.calibration.calibrated = false;
     this.resetFilter();
   }
 
-  /** STEP 4-5: record the palm width at a closer distance to fit sensitivity. */
+  /** STEP 4-5: record the projected palm width at a closer distance to fit sensitivity. */
   calibrateNear(palmWidth: number, depthMm = 60): void {
-    if (!Number.isFinite(palmWidth) || palmWidth <= 0) return;
+    if (!Number.isFinite(palmWidth) || palmWidth <= 1e-5) return;
+    if (!Number.isFinite(depthMm) || depthMm <= 0) return;
+    const nearDepth = clamp(depthMm, 10, this.calibration.referenceDepthMm - 10);
+    if (!Number.isFinite(nearDepth) || nearDepth <= 0 || nearDepth >= this.calibration.referenceDepthMm) return;
     this.calibration.nearWidth = palmWidth;
-    this.calibration.nearDepthMm = clamp(depthMm, 10, this.calibration.referenceDepthMm - 10);
+    this.calibration.nearDepthMm = nearDepth;
     this.calibration.calibrated =
       this.calibration.referenceWidth > 0 &&
       this.calibration.nearWidth > this.calibration.referenceWidth;
@@ -128,25 +132,37 @@ export class SpatialDepthEstimator {
     return this.fittedSensitivity();
   }
 
+  /**
+   * 单目深度估算（V2.4.1）。
+   *
+   *   d = d_ref · (w_ref / w)^p
+   *
+   * 其中 w 必须由 `measurePalmWidthPixels` 从**归一化图像 landmark** 与原始视频尺寸
+   * 计算得到（标定与运行时使用同一函数）。
+   *
+   * `facingFactor` 参数保留以兼容旧调用方，但**不再参与深度计算**：旧版把运行时
+   * 掌宽乘以 facingFactor 而标定存的是未修正宽度，导致手掌倾斜时同一距离的深度
+   * 漂移到 (1/f)^p 倍；在没有可靠的双向姿态补偿前，禁用该修正比静默产生错误深度更安全。
+   */
   estimate(
     palmWidth: number,
-    facingFactor: number,
+    _facingFactor: number,
     timestampMs: number,
     options: Partial<DepthEstimateOptions> = {}
   ): DepthEstimate {
     const opt = { ...DEFAULT_DEPTH_OPTIONS, ...options };
     const fallback = clamp(opt.farBoundaryMm * 0.6, opt.nearBoundaryMm, opt.farBoundaryMm);
-    if (!Number.isFinite(palmWidth) || palmWidth <= 1e-5) {
+    if (!Number.isFinite(palmWidth) || palmWidth <= 1e-5 || !Number.isFinite(timestampMs)) {
       return { depthMm: fallback, clamped: true, approximate: true };
     }
-    // Foreshortening correction: a rotated palm projects narrower, which would
-    // otherwise be mistaken for moving farther away.
-    const corrected = Math.max(1e-5, palmWidth * clamp(facingFactor, 0.25, 1));
-    const reference = this.calibration.referenceWidth > 0 ? this.calibration.referenceWidth : corrected;
+    const reference = this.calibration.referenceWidth > 0 ? this.calibration.referenceWidth : palmWidth;
     // depthSensitivity 是用户的“深度增益”：默认 1 时指数即为拟合出的 p，
     // 两个标定点可以精确复现；区间放宽到 [0.05, 20] 以免夹断合法标定。
     const exponent = clamp(this.fittedSensitivity() * opt.depthSensitivity, 0.05, 20);
-    const raw = this.calibration.referenceDepthMm * Math.pow(reference / corrected, exponent);
+    const raw = this.calibration.referenceDepthMm * Math.pow(reference / palmWidth, exponent);
+    if (!Number.isFinite(raw)) {
+      return { depthMm: fallback, clamped: true, approximate: true };
+    }
     const filtered = this.filter.filter(raw, timestampMs / 1000);
     const bounded = this.lastDepth === null
       ? filtered

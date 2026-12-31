@@ -326,12 +326,17 @@ export class CameraOverlayWorkspace {
     this.previewLast.copy(last);
   }
 
-  /** 三维指尖标记（可选；始终绘制在最上层，不被笔画遮挡）。 */
+  /**
+   * V2.4.1 虚拟绘制光标（世界空间 P_draw，已包含坐标系刚体变换）。
+   * 与 setBrushTip 显示的「物理指尖位置」区分：当左手转动坐标系时，虚拟光标可能
+   * 不再落在物理指尖的屏幕像素上，此时 2D 叠加层会画出两者之间的虚线连接。
+   * 始终绘制在最上层，不被笔画遮挡。
+   */
   setCursor(point: THREE.Vector3 | null): void {
     if (!this.cursorMesh) {
       this.cursorMesh = new THREE.Mesh(
         new THREE.SphereGeometry(2.4, 12, 10),
-        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85, depthTest: false })
+        new THREE.MeshBasicMaterial({ color: 0x34d17b, transparent: true, opacity: 0.9, depthTest: false })
       );
       this.cursorMesh.name = 'handCursorHelper';
       this.cursorMesh.renderOrder = 999;
@@ -344,7 +349,7 @@ export class CameraOverlayWorkspace {
     this.cursorMesh.visible = true;
     this.cursorMesh.position.copy(point);
     const mat = this.cursorMesh.material as THREE.MeshBasicMaterial;
-    mat.color.set(this.cursorState === 'drawing' ? 0x34d17b : this.cursorState === 'hover' ? 0x4a9df6 : this.cursorState === 'selected' ? 0xf6a54a : 0xffffff);
+    mat.color.set(this.cursorState === 'drawing' ? 0x34d17b : 0x4a9df6);
   }
 
   /** 右手笔尖在屏幕上的绘制位置（平滑后的捏合中点）。 */
@@ -645,6 +650,31 @@ export class CameraOverlayWorkspace {
             : this.cursorState === 'selected' ? '#f6a54a'
               : '#ffffff';
       this.drawHand(this.rightHand, 'rgba(246, 173, 85, 0.95)', rightColor, '右手 R');
+    }
+    // V2.4.1：物理指尖（brushTip）与虚拟绘制光标（P_draw）之间的细微虚线连接
+    if (this.cursorMesh?.visible && this.brushTip) {
+      const virtual = this.worldToScreen(this.cursorMesh.position);
+      if (virtual && Math.hypot(virtual.x - this.brushTip.x, virtual.y - this.brushTip.y) > 6) {
+        ctx.save();
+        ctx.scale(this.overlayDpr(), this.overlayDpr());
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(52, 209, 123, 0.7)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(this.brushTip.x, this.brushTip.y);
+        ctx.lineTo(virtual.x, virtual.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(virtual.x, virtual.y, 7, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+        ctx.lineWidth = 3.4;
+        ctx.stroke();
+        ctx.strokeStyle = '#34d17b';
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+        ctx.restore();
+      }
     }
     this.renderer.render(this.scene, this.camera);
   };

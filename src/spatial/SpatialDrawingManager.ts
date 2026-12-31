@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { HandRuntimeState } from '../camera/HandStateManager';
 import { pinchTip } from '../camera/GestureDetector';
 import type { CoordinateFrame } from './CoordinateFrame';
-import { computePalmOrientation, palmWidth as measurePalmWidth } from './PalmOrientation';
+import { measurePalmWidthPixels } from './PalmOrientation';
 import { OneEuroFilter3D } from './SpatialSmoothing';
 import { IsotropicOneEuroFilter2D, OneEuroFilter } from '../geometry/OneEuroFilter';
 import { SpatialCoordinateMapper, DEFAULT_SPATIAL_WORKSPACE, type SpatialWorkspaceConfig } from './SpatialCoordinateMapper';
@@ -47,6 +47,19 @@ export interface SpatialDrawingUpdateOptions {
    * 返回 null 表示射线与平面几乎平行：本帧不采样，笔画保持打开。
    */
   unprojectOnFramePlane?: (screen: { x: number; y: number }, depthLocalMm: number) => THREE.Vector3 | null;
+  /**
+   * V2.4.1：当前坐标系的刚体变换矩阵 M_current（含旋转与平移，世界空间）。
+   * 提供时启用「活动笔画刚体坐标变换」：
+   *   D_axis(t) = M_current · inverse(M_start)
+   *   P_draw(t) = D_axis(t) · P_hand(t)
+   * M_start 在笔画开始那一帧捕获一次，不逐帧重捕，也不重复变换已采样点。
+   */
+  axisMatrix?: THREE.Matrix4;
+  /** 原始视频像素宽高（用于从归一化图像 landmark 测量掌宽，非 CSS 画布尺寸）。 */
+  videoWidth?: number;
+  videoHeight?: number;
+  /** 坐标系突变阈值（度）：超过该值视为坐标系归中/重置，触发笔画分段（默认 40°）。 */
+  maxAxisStepDeg?: number;
 }
 
 /**
@@ -73,6 +86,15 @@ export class SpatialDrawingManager {
   private tipWorld: THREE.Vector3 | null = null;
   private tipScreen: { x: number; y: number } | null = null;
   private depthMm: number | null = null;
+  /** 当前笔画开始时的坐标系矩阵 M_start（只捕获一次）。 */
+  private strokeStartMatrix: THREE.Matrix4 | null = null;
+  /** 上一帧坐标系矩阵，用于检测归中/重置造成的突变。 */
+  private lastAxisMatrix: THREE.Matrix4 | null = null;
+
+  /** 当前活动笔画的坐标系起始矩阵（调试 / 测试用）。 */
+  get activeStrokeStartMatrix(): THREE.Matrix4 | null {
+    return this.strokeStartMatrix ? this.strokeStartMatrix.clone() : null;
+  }
 
   configure(
     config: Partial<SpatialWorkspaceConfig>,
@@ -95,12 +117,15 @@ export class SpatialDrawingManager {
     this.tipScreen = null;
     this.depthMm = null;
     this.outOfBounds = false;
+    this.strokeStartMatrix = null;
+    this.lastAxisMatrix = null;
     this.depthEstimator.resetFilter();
   }
 
   finishStroke(): SpatialStroke | null {
     this.drawing = false;
     this.lastWorld = null;
+    this.strokeStartMatrix = null;
     this.filter.reset();
     this.screenFilter.reset();
     this.depthFilter.reset();
@@ -135,21 +160,19 @@ export class SpatialDrawingManager {
 
     const starting = right.pinch.justStarted || (right.pinch.pinching && !this.drawing);
     if (starting) {
-      // 新的一笔：从原始位置开始，不继承上一笔的滤波状态。
+      // 新的一笔：从原始位置开始，不继承上一笔的滤波状态，也不继承上一笔的 M_start。
       this.filter.reset();
       this.screenFilter.reset();
       this.depthFilter.reset();
+      this.strokeStartMatrix = null;
     }
 
     const tSec = nowMs / 1000;
-    const width = right.worldLandmarks
-      ? measurePalmWidth(right.worldLandmarks, this.config.widthMm / this.config.heightMm)
-      : measurePalmWidth(right.landmarks ?? [], this.config.widthMm / this.config.heightMm);
-    const palm = right.worldLandmarks ?? right.landmarks ?? [];
-    const palmFrame = computePalmOrientation(palm, this.config.widthMm / this.config.heightMm);
-    const facingFactor = palmFrame?.facingFactor ?? 1;
+    // V2.4.1：掌宽统一由「归一化图像 landmark + 原始视频像素尺寸」测量；
+    // 标定与运行时使用同一个函数，绝不使用 worldLandmarks（米制、距离无关）。
+    const width = measurePalmWidthPixels(right.landmarks, options.videoWidth ?? 0, options.videoHeight ?? 0) ?? 0;
     const mapped = this.mapper.map(
-      tip, width, facingFactor,
+      tip, width, 1,
       this.depthEstimator, frame, nowMs,
       this.config,
       this.depthOptions
@@ -157,13 +180,12 @@ export class SpatialDrawingManager {
 
     let depthMm = mapped.depthMm;
     let world = mapped.world;
-    const framePlane = Boolean(options.screenTip && options.unprojectOnFramePlane);
+    // V2.4 遗留平面路径仅在未提供 axisMatrix 时启用（向后兼容）
+    const framePlane = !options.axisMatrix && Boolean(options.screenTip && options.unprojectOnFramePlane);
     const screenAligned = !framePlane && Boolean(options.screenTip && options.unprojectAtDepth);
     let intersectionInvalid = false;
 
     if (framePlane) {
-      // V2.4 双手耦合路径：平滑后的屏幕笔尖 + 平滑后的深度 → 与「附着在坐标系上的深度平面」求交。
-      // 结果已是世界坐标；坐标系转动（左手）会移动该平面 → 右手静止时笔尖仍在世界中移动。
       const screen = this.screenFilter.filter(options.screenTip!.x, options.screenTip!.y, tSec);
       depthMm = Math.max(
         this.config.nearBoundaryMm,
@@ -172,8 +194,6 @@ export class SpatialDrawingManager {
       const depthLocal = depthMm - this.config.depthMm / 2;
       const p = options.unprojectOnFramePlane!(screen, depthLocal);
       this.tipScreen = screen;
-      // 合理性保护：射线几乎平行或交点远离工作区（坐标系接近侧立）时，本帧视为无效，
-      // 不采样、不断笔、不产生极端坐标。
       if (p && Number.isFinite(p.x + p.y + p.z) && p.length() <= MAX_WORLD_POINT_RADIUS_MM) {
         world = p;
       } else {
@@ -181,8 +201,8 @@ export class SpatialDrawingManager {
       }
       this.outOfBounds = depthMm <= this.config.nearBoundaryMm + 0.01 || depthMm >= this.config.farBoundaryMm - 0.01;
     } else if (screenAligned) {
-      // 屏幕对齐路径：平滑后的屏幕笔尖 + 平滑后的深度 → 相机射线反投影。
-      // 结果在屏幕上的投影严格等于笔尖像素，深度变化只改变 3D 位置不改变 2D 落点。
+      // 屏幕对齐路径：平滑后的屏幕笔尖 + 平滑后的深度 → 相机射线 ∩ 全局深度平面 → 基础世界点 P_hand。
+      // 它只表达右手位置（未含坐标系刚体变换），后续在 V2.4.1 路径中再乘 D_axis(t)。
       const screen = this.screenFilter.filter(options.screenTip!.x, options.screenTip!.y, tSec);
       depthMm = Math.max(
         this.config.nearBoundaryMm,
@@ -192,7 +212,6 @@ export class SpatialDrawingManager {
       const cam = options.unprojectAtDepth!(screen, worldZ);
       this.tipScreen = screen;
       if (cam) world = frame.toWorld(cam);
-      // 屏幕全区域都对应有效工作范围，只有深度触到近/远边界才提示越界
       this.outOfBounds = depthMm <= this.config.nearBoundaryMm + 0.01 || depthMm >= this.config.farBoundaryMm - 0.01;
     } else {
       world = mapped.world;
@@ -200,8 +219,38 @@ export class SpatialDrawingManager {
       this.outOfBounds = mapped.outOfBounds;
     }
 
+    // ---- V2.4.1 活动笔画刚体坐标变换 ----
+    // D_axis(t) = M_current · inverse(M_start)，P_draw(t) = D_axis(t) · P_hand(t)
+    // M_start 只在笔画开始（或分段重启）时捕获一次；每帧由当前手点与当前轴矩阵重新计算，
+    // 绝不重复变换已采样点。
+    const axisMatrix = options.axisMatrix;
+    if (axisMatrix && this.drawing && right.pinch.pinching && this.lastAxisMatrix) {
+      const rel = axisMatrix.clone().multiply(this.lastAxisMatrix.clone().invert());
+      const relQ = new THREE.Quaternion().setFromRotationMatrix(rel);
+      const angleDeg = THREE.MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(relQ.w))));
+      if (angleDeg > (options.maxAxisStepDeg ?? 40)) {
+        // 坐标系归中/重置造成的不连续：分段转场（结束当前段，下一段以新姿态为 M_start）
+        finished = this.finishStroke();
+        this.filter.reset();
+        this.screenFilter.reset();
+        this.depthFilter.reset();
+        this.strokeStartMatrix = null;
+        this.drawing = false;
+      }
+    }
+    if (axisMatrix && right.pinch.pinching && (starting || !this.strokeStartMatrix)) {
+      this.strokeStartMatrix = axisMatrix.clone(); // 仅笔画开始 / 分段重启时捕获
+    }
+    if (axisMatrix) {
+      if (this.strokeStartMatrix && right.pinch.pinching && !intersectionInvalid) {
+        const deltaAxis = axisMatrix.clone().multiply(this.strokeStartMatrix.clone().invert());
+        world = world.clone().applyMatrix4(deltaAxis);
+      }
+      this.lastAxisMatrix = axisMatrix.clone();
+    }
+
     this.depthMm = depthMm;
-    this.tipWorld = intersectionInvalid ? null : world;
+    this.tipWorld = intersectionInvalid ? null : world; // 虚拟绘制光标 = P_draw
 
     if (right.pinch.pinching) {
       this.drawing = true;
