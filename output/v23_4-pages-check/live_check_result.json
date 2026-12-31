@@ -1,0 +1,10 @@
+{
+  "url": "https://roderickchan23.github.io/awesome-air-draw-3d/",
+  "exceptions": [],
+  "consoleErrors": [],
+  "failedRequests": [],
+  "steps": [
+    "首页 DOM: {\"title\":\"AirDraw 3D — 手势空中绘图与三维实体建模\",\"origin\":\"https://roderickchan23.github.io\",\"path\":\"/awesome-air-draw-3d/\",\"navText\":\"空间画布 三维模型\",\"bodyLen\":751,\"canvases\":5,\"hasVideo\":true,\"buttons\":[\"空间画布\",\"三维模型\",\"01 画平面图形\",\"02 拉伸成立体\",\"导出 STL\",\"绘画平面\",\"立拉伸\",\"撤撤销\"]}"
+  ],
+  "ok": true
+}
