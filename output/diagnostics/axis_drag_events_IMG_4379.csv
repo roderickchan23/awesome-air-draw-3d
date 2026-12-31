@@ -1,0 +1,7 @@
+frameIndex,timestampMs,kind,axis
+24,800,grab,x
+25,833,release,
+89,2967,grab,x
+104,3467,release,
+176,5867,grab,y
+267,8900,release,

@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<title>V2.4.3 Real Video Diagnostic Harness (production pipeline)</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 12px/1.4 monospace; }
+  #stage { position: relative; width: 720px; height: 540px; }
+  video { display: none; }
+  canvas { position: absolute; inset: 0; width: 720px; height: 540px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" muted playsinline></video>
+  <canvas id="overlay" width="720" height="540"></canvas>
+</div>
+<pre id="status">init…</pre>
+<script type="module">
+// =====================================================================
+// 真实视频诊断 harness（诊断用途，不改任何生产参数）
+// 管线：MediaPipe(production config) → BimanualGestureManager(生产身份/捏合/宽限)
+//       → AxisGrabController(生产抓轴状态机，屏幕坐标适配层)
+// =====================================================================
+import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+const BASE = '/awesome-air-draw-3d';
+const params = new URLSearchParams(location.search);
+const VIDEO_FILE = params.get('video') || 'IMG_4378.mp4';
+const VIDEO_SRC = `${BASE}/output/v24_3-video/${VIDEO_FILE}`;
+const VIEW_W = 800, VIEW_H = 600;            // 适配层虚拟视口（AxisGrab 屏幕坐标）
+const CANVAS_W = 720, CANVAS_H = 540;
+
+const audit = (window.__videoAudit = {
+  ready: false, error: null, done: false,
+  config: null, meta: null, mirror: null,
+  rawFrames: [], frameMetrics: [], identityEvents: [],
+  pinchEvents: [], axisEvents: [], failures: [],
+  summary: null
+});
+const statusEl = document.getElementById('status');
+const say = (s) => { statusEl.textContent = `${VIDEO_FILE} · ${s}`; };
+
+const video = document.getElementById('v');
+video.src = VIDEO_SRC;
+video.muted = true;
+video.addEventListener('loadedmetadata', () => {
+  audit.meta = { file: VIDEO_FILE, w: video.videoWidth, h: video.videoHeight, durationSec: video.duration };
+  audit.ready = true;
+  say('metadata ' + JSON.stringify(audit.meta));
+});
+video.addEventListener('error', () => {
+  audit.error = 'decode-error code=' + (video.error?.code ?? '?');
+  audit.ready = true; audit.done = true;
+  say('ERROR ' + audit.error);
+});
+
+const ctx = document.getElementById('overlay').getContext('2d');
+const CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+function draw(hands, state, ts) {
+  ctx.save();
+  ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+  ctx.drawImage(video, 0, 0, CANVAS_W, CANVAS_H);
+  for (const h of hands) {
+    const pts = h.landmarks.map((p) => ({ x: p.x * CANVAS_W, y: p.y * CANVAS_H }));
+    ctx.strokeStyle = h.handedness === 'Left' ? 'rgba(79,209,197,.95)' : 'rgba(246,173,85,.95)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (const [a, b] of CONNECTIONS) { ctx.moveTo(pts[a].x, pts[a].y); ctx.lineTo(pts[b].x, pts[b].y); }
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    for (const p of pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2); ctx.fill(); }
+  }
+  // 身份分配与捏合状态标注
+  const tag = (rh, label) => {
+    if (!rh) return;
+    const p = rh.landmarks[9];
+    const x = p.x * CANVAS_W, y = p.y * CANVAS_H;
+    const pinch = label === 'L' ? state.left.pinch : state.right.pinch;
+    ctx.fillStyle = label === 'L' ? '#4fd1c5' : '#f6ad55';
+    ctx.font = 'bold 14px monospace';
+    ctx.fillText(`${label}${pinch.pinching ? '·PINCH' : ''}${pinch.trackingLost ? '·HELD' : ''} ${pinch.normalizedDistance !== undefined && Number.isFinite(pinch.normalizedDistance) ? pinch.normalizedDistance.toFixed(2) : ''}`, x + 8, y - 8);
+  };
+  tag(state.left.landmarks ? { landmarks: state.left.landmarks } : null, 'L');
+  tag(state.right.landmarks ? { landmarks: state.right.landmarks } : null, 'R');
+  ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.fillRect(0, 0, 460, 24);
+  ctx.fillStyle = '#8ef'; ctx.font = '12px monospace';
+  const drag = state._axis;
+  ctx.fillText(`t=${(ts/1000).toFixed(2)}s raw=${state._rawCount} L=${state.left.detected?1:0} R=${state.right.detected?1:0} axis=${drag?.state ?? '-'}${drag?.axis ? ':'+drag.axis : ''}${state._failTag ? ' FAIL=' + state._failTag : ''}`, 6, 16);
+  ctx.restore();
+}
+
+function distance2D(a, b, w, h) {
+  return Math.hypot((a.x - b.x) * w, (a.y - b.y) * h);
+}
+
+async function main() {
+  // ---------- 生产 MediaPipe 配置（与 HandTracker.create 完全一致；GPU delegate） ----------
+  const fileset = await FilesetResolver.forVisionTasks(`${BASE}/wasm`);
+  const landmarker = await HandLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: `${BASE}/models/hand_landmarker.task`, delegate: 'GPU' },
+    runningMode: 'VIDEO',
+    numHands: 2,
+    minHandDetectionConfidence: 0.35,   // 生产值（Constants/HandTracker 默认），未改动
+    minHandPresenceConfidence: 0.35,
+    minTrackingConfidence: 0.35
+  });
+  audit.config = {
+    package: '@mediapipe/tasks-vision@1.5.0（package.json 固定版本）',
+    wasm: `${BASE}/wasm（项目自带文件）`,
+    model: `${BASE}/models/hand_landmarker.task（项目自带）`,
+    delegate: 'GPU', runningMode: 'VIDEO', numHands: 2,
+    minHandDetectionConfidence: 0.35, minHandPresenceConfidence: 0.35, minTrackingConfidence: 0.35,
+    pinch: { startThreshold: 0.28, releaseThreshold: 0.42, stabilizeFrames: 2, smoothing: 0.45 },
+    handLossGraceMs: 350,
+    identity: { swapConfirmFrames: 4, lowConfidence: 0.55 },
+    axisGrab: { maxStepDeg: 35, deadbandDeg: 0.15, trackingGraceSec: 0.35, minBallRadiusPx: 45 },
+    inferenceInputMirrored: false,
+    displayCssMirrored: false,
+    preprocessingRotationDegrees: 0
+  };
+  audit.mirror = { videoWidth: video.videoWidth, videoHeight: video.videoHeight, inferenceInputMirrored: false, displayCssMirrored: false, preprocessingRotationDegrees: 0, cameraHint: 'front-camera（用户确认，保存的视频可能已镜像）' };
+
+  // ---------- 生产身份 / 捏合 / 宽限管线 ----------
+  const { BimanualGestureManager } = await import(`${BASE}/src/camera/BimanualGestureManager.ts`);
+  const { AxisGrabController } = await import(`${BASE}/src/spatial/AxisGrabController.ts`);
+  const { FRAME_GIZMO_SIZE } = await import(`${BASE}/src/spatial/CoordinateFrame.ts`);
+  const bimanual = new BimanualGestureManager({
+    pinch: { startThreshold: 0.28, releaseThreshold: 0.42, aspectRatio: video.videoWidth / video.videoHeight, smoothing: 0.45, stabilizeFrames: 2, graceMs: 350 },
+    graceMs: 350,
+    mirrorDisplay: false
+  });
+  const axisGrab = new AxisGrabController();
+
+  const origin = { x: VIEW_W / 2, y: VIEW_H / 2 };
+  const GIZMO_PX = 120; // 适配层：把 FRAME_GIZMO_SIZE 世界轴端映射到虚拟视口的像素长度（记录在案）
+  const endpointsFor = () => {
+    // 适配层说明：视频里没有可交互的坐标系 → 姿态恒 identity，轴端为固定投影。
+    // 抓轴状态在此仅反映「若用户此刻抓轴，生产状态机会如何反应」（pinch/跟踪驱动）。
+    return {
+      x: { x: origin.x + GIZMO_PX, y: origin.y },
+      y: { x: origin.x, y: origin.y - GIZMO_PX },
+      z: { x: origin.x, y: origin.y }
+    };
+  };
+
+  // ---------- 事件 / 失败分类 ----------
+  const frames = audit.rawFrames, metrics = audit.frameMetrics;
+  const identityEvents = audit.identityEvents, pinchEvents = audit.pinchEvents, axisEvents = audit.axisEvents;
+  const failures = audit.failures;
+  let lastTsMs = -1, lastPresentedFrames = 0, frameIndex = 0;
+  let timestampAnomalies = 0, skippedFramesTotal = 0;
+  let prevLeftPresent = false, prevRightPresent = false;
+  let prevPinchL = false, prevPinchR = false;
+  let prevDragState = 'IDLE', prevGrabbed = null;
+
+
+  const processFrame = (now, metadata) => {
+    try {
+      const timestampMs = Math.round(metadata.mediaTime * 1000);
+      const skippedFrames = Math.max(0, metadata.presentedFrames - lastPresentedFrames - 1);
+      skippedFramesTotal += skippedFrames;
+      lastPresentedFrames = metadata.presentedFrames;
+      if (timestampMs <= lastTsMs) {
+        timestampAnomalies++;
+        say(`timestamp anomaly ${timestampMs} <= ${lastTsMs}`);
+        return;
+      }
+      lastTsMs = timestampMs;
+
+      // ---- Layer 1/2: MediaPipe（production 配置） → 归一化 ----
+      const result = landmarker.detectForVideo(video, timestampMs);
+      const handednessList = result.handedness; // 使用 handedness（不用弃用的 handednesses）
+      const detections = (result.landmarks ?? []).map((landmarks, i) => {
+        const category = handednessList?.[i]?.[0];
+        const wrist = landmarks[0], thumbTip = landmarks[4], indexTip = landmarks[8];
+        const indexMcp = landmarks[5], pinkyMcp = landmarks[17];
+        const pinchDistancePx = distance2D(thumbTip, indexTip, video.videoWidth, video.videoHeight);
+        const palmWidthPx = distance2D(indexMcp, pinkyMcp, video.videoWidth, video.videoHeight);
+        return {
+          detectionIndex: i,
+          rawLabel: category?.categoryName ?? 'Unknown',
+          handednessScore: Number.isFinite(category?.score) ? category.score : null,
+          landmarks, worldLandmarks: result.worldLandmarks?.[i] ?? null,
+          wristX: wrist?.x ?? null, wristY: wrist?.y ?? null,
+          pinchDistancePx: +pinchDistancePx.toFixed(1),
+          palmWidthPx: +palmWidthPx.toFixed(1),
+          pinchRatio: palmWidthPx > 1 ? +(pinchDistancePx / palmWidthPx).toFixed(3) : null
+        };
+      });
+
+      // ---- Layer 3: HandIdentityManager（真实生产类，经 BimanualGestureManager） ----
+      const bimanualFrame = {
+        hands: detections.map((d) => ({
+          landmarks: d.landmarks, worldLandmarks: d.worldLandmarks,
+          handedness: d.rawLabel === 'Left' ? 'Left' : 'Right',
+          handednessConfidence: d.handednessScore ?? 0,
+          timestamp: timestampMs
+        })),
+        stale: false, heldMs: 0, error: false, timestamp: timestampMs
+      };
+      const state = bimanual.update(bimanualFrame);
+
+      // ---- Layer 4: AxisGrabController（生产类；屏幕坐标适配层） ----
+      const L = state.left, R = state.right;
+      const toScreen = (lm) => ({ x: lm.x * VIEW_W, y: lm.y * VIEW_H });
+      const leftLm = L.landmarks;
+      const res2 = axisGrab.update({
+        pinch: L.pinch.pinching,
+        thumb: leftLm ? toScreen(leftLm[4]) : null,
+        index: leftLm ? toScreen(leftLm[8]) : null,
+        origin,
+        endpoints: endpointsFor(),
+        trackingAvailable: L.detected,
+        trackingLostForMs: L.detected ? 0 : L.heldMs,
+        timeSec: timestampMs / 1000
+      });
+
+      // ---- 事件记录 ----
+      const identityEventsRaw = [];
+      const dbg = state.resolved.identityDebug;
+      if (dbg && dbg.overrideReason) {
+        identityEventsRaw.push(dbg);
+        identityEvents.push({ frameIndex, timestampMs, ...dbg });
+      }
+      if (prevPinchL && !L.pinch.pinching) {
+        pinchEvents.push({ frameIndex, timestampMs, role: 'LEFT', kind: 'release', dist: L.pinch.normalizedDistance, scale: L.pinch.handScale, rawDist: L.pinch.rawNormalizedDistance, lostMs: L.heldMs, trackingLost: L.pinch.trackingLost });
+        failures.push({ frameIndex, timestampMs, stage: 'PINCH_RELEASED', detail: `LEFT pinch released dist=${L.pinch.normalizedDistance?.toFixed(3)} scale=${L.pinch.handScale} lostMs=${L.heldMs}` });
+      }
+      if (!prevPinchL && L.pinch.pinching) {
+        pinchEvents.push({ frameIndex, timestampMs, role: 'LEFT', kind: 'start', dist: L.pinch.normalizedDistance });
+      }
+      if (prevPinchR && !R.pinch.pinching) {
+        pinchEvents.push({ frameIndex, timestampMs, role: 'RIGHT', kind: 'release', dist: R.pinch.normalizedDistance, scale: R.pinch.handScale, rawDist: R.pinch.rawNormalizedDistance, lostMs: R.heldMs, trackingLost: R.pinch.trackingLost });
+        failures.push({ frameIndex, timestampMs, stage: 'PINCH_RELEASED', detail: `RIGHT pinch released dist=${R.pinch.normalizedDistance?.toFixed(3)} scale=${R.pinch.handScale} lostMs=${R.heldMs}` });
+      }
+      if (!prevPinchR && R.pinch.pinching) {
+        pinchEvents.push({ frameIndex, timestampMs, role: 'RIGHT', kind: 'start', dist: R.pinch.normalizedDistance });
+      }
+      const dragState = axisGrab.dragState;
+      const grabbed = axisGrab.grabbedAxis;
+      if (res2.justReleased) {
+        axisEvents.push({ frameIndex, timestampMs, kind: 'release', reason: axisGrab.releaseReason, axis: grabbed });
+        failures.push({ frameIndex, timestampMs, stage: 'AXIS_GRAB_RELEASED', detail: `axis=${grabbed} reason=${axisGrab.releaseReason}` });
+      }
+      if (res2.justGrabbed) {
+        axisEvents.push({ frameIndex, timestampMs, kind: 'grab', axis: grabbed });
+      }
+      if (prevDragState === 'FROZEN' && dragState === 'DRAGGING') {
+        axisEvents.push({ frameIndex, timestampMs, kind: 'resume', axis: grabbed });
+      }
+      if (prevDragState === 'DRAGGING' && dragState === 'FROZEN') {
+        axisEvents.push({ frameIndex, timestampMs, kind: 'freeze', axis: grabbed });
+      }
+      prevDragState = dragState; prevGrabbed = grabbed;
+      prevPinchL = L.pinch.pinching; prevPinchR = R.pinch.pinching;
+      prevLeftPresent = L.detected; prevRightPresent = R.detected;
+
+      // ---- 帧记录 ----
+      const frameRec = {
+        frameIndex, timestampMs, skippedFrames,
+        rawCount: detections.length,
+        detections: detections.map((d) => ({
+          detectionIndex: d.detectionIndex, rawLabel: d.rawLabel, handednessScore: d.handednessScore,
+          trackId: d.rawLabel === 'Left' ? (state.resolved.left ? 'LEFT' : null) : (state.resolved.right ? 'RIGHT' : null),
+          assignedRole: (state.resolved.left && d.landmarks === state.resolved.left.landmarks) ? 'LEFT'
+            : (state.resolved.right && d.landmarks === state.resolved.right.landmarks) ? 'RIGHT' : 'UNKNOWN',
+          wristX: d.wristX, wristY: d.wristY,
+          pinchDistancePx: d.pinchDistancePx, palmWidthPx: d.palmWidthPx, pinchRatio: d.pinchRatio
+        })),
+        identity: {
+          assigned: { left: !!state.resolved.left, right: !!state.resolved.right },
+          overrideReason: dbg?.overrideReason ?? null,
+          reportedRole: dbg?.reportedRole ?? null, reportedConfidence: dbg?.reportedConfidence ?? null
+        },
+        pinch: {
+          left: { pinching: L.pinch.pinching, dist: L.pinch.normalizedDistance, scale: L.pinch.handScale, rawDist: L.pinch.rawNormalizedDistance, lostMs: L.heldMs, trackingLost: L.pinch.trackingLost },
+          right: { pinching: R.pinch.pinching, dist: R.pinch.normalizedDistance, scale: R.pinch.handScale, rawDist: R.pinch.rawNormalizedDistance, lostMs: R.heldMs, trackingLost: R.pinch.trackingLost }
+        },
+        axisDrag: { state: dragState, grabbedAxis: grabbed ?? null, lastReleaseReason: axisGrab.releaseReason },
+        inferMs: null
+      };
+      frames.push(frameRec);
+      // frame_metrics.csv 行
+      metrics.push({
+        frameIndex, timestampMs, rawCount: detections.length,
+        leftAssigned: frameRec.identity.assigned.left ? 1 : 0,
+        rightAssigned: frameRec.identity.assigned.right ? 1 : 0,
+        leftPinch: L.pinch.pinching ? 1 : 0, rightPinch: R.pinch.pinching ? 1 : 0,
+        leftDist: L.pinch.normalizedDistance, rightDist: R.pinch.normalizedDistance,
+        leftScale: L.pinch.handScale, rightScale: R.pinch.handScale,
+        override: frameRec.identity.overrideReason ?? '',
+        axisState: dragState, grabbedAxis: grabbed ?? '',
+        rawLabels: detections.map((d) => d.rawLabel).join('|'),
+        rawScores: detections.map((d) => d.handednessScore?.toFixed(3) ?? '').join('|')
+      });
+
+      state._rawCount = detections.length;
+      state._axis = { state: dragState, axis: grabbed };
+      const drawHands = [];
+      if (state.resolved.left) drawHands.push({ landmarks: state.resolved.left.landmarks, handedness: 'Left' });
+      if (state.resolved.right) drawHands.push({ landmarks: state.resolved.right.landmarks, handedness: 'Right' });
+      draw(drawHands, state, timestampMs);
+      if (frameIndex % 30 === 0) say(`frame ${frameIndex} t=${(timestampMs / 1000).toFixed(1)}s raw=${detections.length} axis=${dragState}`);
+      frameIndex++;
+    } catch (err) {
+      audit.error = 'sample: ' + (err?.message ?? String(err)) + '\n' + (err?.stack ?? '');
+      audit.done = true;
+      say('SAMPLE ERROR: ' + audit.error);
+      return;
+    }
+  };
+
+
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    const fl = frames;
+    const confs = fl.flatMap((f) => f.detections.map((d) => d.handednessScore).filter((v) => v != null));
+    const zeroRanges = [];
+    let zStart = null;
+    for (const f of fl) {
+      if (f.rawCount === 0 && zStart === null) zStart = f.timestampMs;
+      if (f.rawCount > 0 && zStart !== null) { zeroRanges.push([zStart, f.timestampMs]); zStart = null; }
+    }
+    if (zStart !== null) zeroRanges.push([zStart, lastTsMs]);
+    const leftFlips = fl.filter((f, i) => i > 0 && f.identity.assigned.left !== fl[i - 1].identity.assigned.left).length;
+    const rightFlips = fl.filter((f, i) => i > 0 && f.identity.assigned.right !== fl[i - 1].identity.assigned.right).length;
+    const rawFlipCount = fl.filter((f, i) => {
+      if (i === 0 || f.rawCount !== 1 || fl[i - 1].rawCount !== 1) return false;
+      return f.detections[0].rawLabel !== fl[i - 1].detections[0].rawLabel;
+    }).length;
+    audit.summary = {
+      video: VIDEO_FILE,
+      meta: audit.meta,
+      mirror: audit.mirror,
+      config: audit.config,
+      totalSourceDurationSec: +(video.duration ?? 0).toFixed(2),
+      totalProcessedFrames: fl.length,
+      note2: 'skip 统计在 seek 模式下 = 0（每个采样帧都被处理）；源帧率由 rVFC 探测中位数估计',
+      actualProcessedFps: fl.length > 1 ? +((fl.length) / ((fl[fl.length - 1].timestampMs - fl[0].timestampMs) / 1000)).toFixed(2) : null,
+      skippedFrameCount: skippedFramesTotal,
+      timestampAnomalies,
+      framesWithZeroDetectedHands: fl.filter((f) => f.rawCount === 0).length,
+      zeroDetectionRangesSec: zeroRanges.map(([a, b]) => [+(a / 1000).toFixed(2), +(b / 1000).toFixed(2)]),
+      rawLabelFlips: rawFlipCount,
+      assignedLeftPresenceChanges: leftFlips,
+      assignedRightPresenceChanges: rightFlips,
+      identityOverrideEvents: identityEvents.length,
+      identityOverrideByReason: identityEvents.reduce((m, e) => { const k = e.overrideReason ?? 'null'; m[k] = (m[k] ?? 0) + 1; return m; }, {}),
+      lowConfidenceEvents: identityEvents.filter((e) => e.overrideReason === 'low-confidence-flip').length,
+      pinchInterruptions: pinchEvents.filter((e) => e.kind === 'release').length,
+      pinchReleasesByRole: {
+        LEFT: pinchEvents.filter((e) => e.kind === 'release' && e.role === 'LEFT').length,
+        RIGHT: pinchEvents.filter((e) => e.kind === 'release' && e.role === 'RIGHT').length
+      },
+      axisDragInterruptions: axisEvents.filter((e) => e.kind === 'release').length,
+      axisFreezeResume: {
+        freeze: axisEvents.filter((e) => e.kind === 'freeze').length,
+        resume: axisEvents.filter((e) => e.kind === 'resume').length
+      },
+      failureStageCounts: failures.reduce((m, f) => { m[f.stage] = (m[f.stage] ?? 0) + 1; return m; }, {}),
+      note: 'handednessScore 为 MediaPipe handedness 类目分；图内逐帧 raw detector confidence 不由 JS API 暴露（如实说明）'
+    };
+    audit.done = true;
+    say('DONE ' + JSON.stringify(audit.summary));
+  };
+
+  // ---------- 顺序 seek 解码（采样网格 1/30s；时间戳用真实 mediaTime） ----------
+  // headless 下 rVFC 触发不可靠（软件解码合成路径），Phase A 改用解码器计数器
+  // getVideoPlaybackQuality().totalVideoFrames 估计源帧率；估计失败则按 iPhone 默认 30fps。
+  say('measuring source fps…');
+  await video.play();
+  const fpsInfo = await new Promise((resolve) => {
+    const startFrames = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality().totalVideoFrames : 0;
+    const t0 = video.currentTime;
+    const poll = () => {
+      if (video.ended || video.paused) {
+        const endFrames = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality().totalVideoFrames : 0;
+        resolve({ frames: endFrames - startFrames, span: video.currentTime - t0 });
+        return;
+      }
+      setTimeout(poll, 100);
+    };
+    poll();
+    video.addEventListener('ended', () => {}, { once: true });
+    setTimeout(() => { /* 兜底由 ended/paused 触发 */ }, 40000);
+  });
+  video.pause();
+  // headless 软件解码下播放计数不可靠（本机实测解码呈现仅 ~4 帧/13.6s），
+  // 故不采用播放测得的伪 fps；采样网格固定 1/30s（iPhone 前摄默认 30fps），如实标注假设。
+  const fps = 30;
+  const medianDelta = 1 / fps;
+  audit.summaryExtra = {
+    processingMode: 'sequential-seek（1/30s 采样网格 seek 解码；mediaTime 为真实时间戳）',
+    sourceFpsEstimate: +fps.toFixed(2),
+    fpsMeasuredFrames: fpsInfo.frames,
+    fpsMeasuredSpanSec: +fpsInfo.span.toFixed(2),
+    frameStepSec: +medianDelta.toFixed(5),
+    samplingNote: 'seek 步进为采样网格；未对每条编码帧做指纹校验，若源 fps≠30 存在抽样偏差（已如实标注）'
+  };
+  say(`fps=${fps.toFixed(2)} step=${medianDelta.toFixed(4)}s`);
+
+  const seekTo = (t) => new Promise((resolve) => {
+    const onSeeked = () => { video.removeEventListener('seeked', onSeeked); resolve(); };
+    video.addEventListener('seeked', onSeeked);
+    video.currentTime = t;
+  });
+  let presented = 0;
+  const duration = video.duration;
+  for (let t = 0; t <= duration + 1e-6 && !audit.error; t += medianDelta) {
+    await seekTo(Math.min(t, Math.max(0, duration - 1e-4)));
+    await processFrame(null, { mediaTime: Math.min(t, duration), presentedFrames: ++presented });
+  }
+  finish();
+}
+
+async function boot() {
+  try { await main(); }
+  catch (err) {
+    audit.error = 'boot: ' + (err?.message ?? String(err));
+    audit.ready = true; audit.done = true;
+    say('BOOT ERROR: ' + audit.error);
+  }
+}
+if (video.readyState >= 1) boot();
+else video.addEventListener('loadedmetadata', () => boot(), { once: true });
+</script>
+</body>
+</html>

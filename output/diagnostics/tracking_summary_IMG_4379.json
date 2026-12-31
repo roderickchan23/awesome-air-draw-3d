@@ -1,0 +1,86 @@
+{
+  "video": "IMG_4379.mp4",
+  "meta": {
+    "file": "IMG_4379.mp4",
+    "w": 568,
+    "h": 320,
+    "durationSec": 10.866667
+  },
+  "mirror": {
+    "videoWidth": 568,
+    "videoHeight": 320,
+    "inferenceInputMirrored": false,
+    "displayCssMirrored": false,
+    "preprocessingRotationDegrees": 0,
+    "cameraHint": "front-camera（用户确认，保存的视频可能已镜像）"
+  },
+  "config": {
+    "package": "@mediapipe/tasks-vision@1.5.0（package.json 固定版本）",
+    "wasm": "/awesome-air-draw-3d/wasm（项目自带文件）",
+    "model": "/awesome-air-draw-3d/models/hand_landmarker.task（项目自带）",
+    "delegate": "GPU",
+    "runningMode": "VIDEO",
+    "numHands": 2,
+    "minHandDetectionConfidence": 0.35,
+    "minHandPresenceConfidence": 0.35,
+    "minTrackingConfidence": 0.35,
+    "pinch": {
+      "startThreshold": 0.28,
+      "releaseThreshold": 0.42,
+      "stabilizeFrames": 2,
+      "smoothing": 0.45
+    },
+    "handLossGraceMs": 350,
+    "identity": {
+      "swapConfirmFrames": 4,
+      "lowConfidence": 0.55
+    },
+    "axisGrab": {
+      "maxStepDeg": 35,
+      "deadbandDeg": 0.15,
+      "trackingGraceSec": 0.35,
+      "minBallRadiusPx": 45
+    },
+    "inferenceInputMirrored": false,
+    "displayCssMirrored": false,
+    "preprocessingRotationDegrees": 0
+  },
+  "totalSourceDurationSec": 10.87,
+  "totalProcessedFrames": 327,
+  "note2": "skip 统计在 seek 模式下 = 0（每个采样帧都被处理）；源帧率由 rVFC 探测中位数估计",
+  "actualProcessedFps": 30.09,
+  "skippedFrameCount": 0,
+  "timestampAnomalies": 0,
+  "framesWithZeroDetectedHands": 17,
+  "zeroDetectionRangesSec": [
+    [
+      10.33,
+      10.87
+    ]
+  ],
+  "rawLabelFlips": 0,
+  "assignedLeftPresenceChanges": 3,
+  "assignedRightPresenceChanges": 1,
+  "identityOverrideEvents": 2,
+  "identityOverrideByReason": {
+    "trajectory-swap": 2
+  },
+  "lowConfidenceEvents": 0,
+  "pinchInterruptions": 6,
+  "pinchReleasesByRole": {
+    "LEFT": 5,
+    "RIGHT": 1
+  },
+  "axisDragInterruptions": 3,
+  "axisFreezeResume": {
+    "freeze": 0,
+    "resume": 0
+  },
+  "failureStageCounts": {
+    "PINCH_RELEASED": 6,
+    "AXIS_GRAB_RELEASED": 3
+  },
+  "note": "handednessScore 为 MediaPipe handedness 类目分；图内逐帧 raw detector confidence 不由 JS API 暴露（如实说明）",
+  "consoleErrors": [],
+  "exceptions": 0
+}

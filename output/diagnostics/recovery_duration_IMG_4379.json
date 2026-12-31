@@ -1,0 +1,41 @@
+{
+  "video": "IMG_4379",
+  "definition": "恢复时长 = 某手（或双手）从「身份层不再指派」到「重新指派」的时长；双手区间与单手区间分开统计",
+  "recoveryEvents": [
+    {
+      "hand": "left",
+      "lostFromSec": 3.5,
+      "recoveredSec": 5.7,
+      "durationSec": 2.2,
+      "exceededGrace350ms": true
+    },
+    {
+      "hand": "left",
+      "lostFromSec": 10.33,
+      "recoveredSec": null,
+      "durationSec": 0.53,
+      "note": "视频结束仍未恢复"
+    },
+    {
+      "hand": "right",
+      "lostFromSec": 10.23,
+      "recoveredSec": null,
+      "durationSec": 0.63,
+      "note": "视频结束仍未恢复"
+    },
+    {
+      "hand": "BOTH",
+      "lostFromSec": 10.33,
+      "recoveredSec": null,
+      "durationSec": 0.53,
+      "note": "视频结束仍未恢复"
+    }
+  ],
+  "count": 4,
+  "recoveredCount": 1,
+  "avgRecoverySec": 2.2,
+  "maxRecoverySec": 2.2,
+  "exceedingGrace350ms": [
+    "left@3.5s (2.2s)"
+  ]
+}

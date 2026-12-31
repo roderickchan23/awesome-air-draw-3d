@@ -1,0 +1,10 @@
+frameIndex,timestampMs,stage,detail
+25,833,PINCH_RELEASED,LEFT pinch released dist=0.847 scale=0.1726828356217055 lostMs=0
+25,833,AXIS_GRAB_RELEASED,axis=null reason=pinch-released
+52,1733,PINCH_RELEASED,LEFT pinch released dist=0.517 scale=0.25251433345637575 lostMs=0
+104,3467,PINCH_RELEASED,LEFT pinch released dist=0.655 scale=0.2363598880395268 lostMs=0
+104,3467,AXIS_GRAB_RELEASED,axis=null reason=pinch-released
+267,8900,PINCH_RELEASED,LEFT pinch released dist=0.822 scale=0.19022820596926268 lostMs=0
+267,8900,AXIS_GRAB_RELEASED,axis=null reason=pinch-released
+298,9933,PINCH_RELEASED,LEFT pinch released dist=0.826 scale=0.22649932852825755 lostMs=0
+304,10133,PINCH_RELEASED,RIGHT pinch released dist=0.545 scale=0.286075039121334 lostMs=0

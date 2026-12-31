@@ -1,0 +1,7 @@
+frameIndex,timestampMs,reportedRole,reportedConfidence,assignedRole,overrideReason,flipStreak
+103,3433,Right,0.57763671875,Right,trajectory-swap,0
+104,3467,Right,0.55712890625,Right,trajectory-swap,0
+180,6000,Left,0.826171875,Right,unconfirmed-flip,1
+379,12633,Left,0.9246826171875,Right,trajectory-swap,0
+388,12933,Right,0.77978515625,Right,trajectory-swap,0
+391,13033,Right,0.6806640625,Right,trajectory-swap,0

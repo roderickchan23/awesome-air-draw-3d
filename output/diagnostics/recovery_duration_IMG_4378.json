@@ -1,0 +1,64 @@
+{
+  "video": "IMG_4378",
+  "definition": "恢复时长 = 某手（或双手）从「身份层不再指派」到「重新指派」的时长；双手区间与单手区间分开统计",
+  "recoveryEvents": [
+    {
+      "hand": "left",
+      "lostFromSec": 0,
+      "recoveredSec": 0.2,
+      "durationSec": 0.2,
+      "exceededGrace350ms": false
+    },
+    {
+      "hand": "right",
+      "lostFromSec": 5.33,
+      "recoveredSec": 6,
+      "durationSec": 0.67,
+      "exceededGrace350ms": true
+    },
+    {
+      "hand": "BOTH",
+      "lostFromSec": 5.33,
+      "recoveredSec": 6,
+      "durationSec": 0.67,
+      "exceededGrace350ms": true
+    },
+    {
+      "hand": "left",
+      "lostFromSec": 3.53,
+      "recoveredSec": 6.63,
+      "durationSec": 3.1,
+      "exceededGrace350ms": true
+    },
+    {
+      "hand": "left",
+      "lostFromSec": 13.1,
+      "recoveredSec": null,
+      "durationSec": 0.5,
+      "note": "视频结束仍未恢复"
+    },
+    {
+      "hand": "right",
+      "lostFromSec": 13.13,
+      "recoveredSec": null,
+      "durationSec": 0.47,
+      "note": "视频结束仍未恢复"
+    },
+    {
+      "hand": "BOTH",
+      "lostFromSec": 13.13,
+      "recoveredSec": null,
+      "durationSec": 0.47,
+      "note": "视频结束仍未恢复"
+    }
+  ],
+  "count": 7,
+  "recoveredCount": 4,
+  "avgRecoverySec": 1.16,
+  "maxRecoverySec": 3.1,
+  "exceedingGrace350ms": [
+    "right@5.33s (0.67s)",
+    "BOTH@5.33s (0.67s)",
+    "left@3.53s (3.1s)"
+  ]
+}

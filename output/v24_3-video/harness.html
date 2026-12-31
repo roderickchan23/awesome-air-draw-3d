@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<title>V2.4.3 Video Audit Harness</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 13px/1.4 monospace; }
+  #stage { position: relative; width: 640px; height: 480px; }
+  video { display: none; }
+  canvas { position: absolute; inset: 0; width: 640px; height: 480px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" muted playsinline></video>
+  <canvas id="overlay" width="640" height="480"></canvas>
+</div>
+<pre id="status">init…</pre>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+const BASE = '/awesome-air-draw-3d';
+const VIDEO_SRC = BASE + '/output/v24_3-video/IMG_4378.mp4';
+const audit = (window.__videoAudit = {
+  ready: false, error: null, meta: null, frames: [], summary: null, done: false
+});
+const statusEl = document.getElementById('status');
+const say = (s) => { statusEl.textContent = s; };
+
+const video = document.getElementById('v');
+video.src = VIDEO_SRC;
+video.muted = true;
+video.playbackRate = 1.0;
+video.addEventListener('loadedmetadata', () => {
+  audit.meta = { w: video.videoWidth, h: video.videoHeight, durationSec: video.duration };
+  audit.ready = true;
+  say('metadata: ' + JSON.stringify(audit.meta));
+});
+video.addEventListener('error', () => {
+  audit.error = 'decode-error code=' + (video.error?.code ?? '?');
+  audit.ready = true;
+  say('ERROR: ' + audit.error);
+});
+
+const VIDEO_W = 640, VIDEO_H = 480;
+const ctx = document.getElementById('overlay').getContext('2d');
+const CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+function drawSkeleton(hands, ts) {
+  ctx.save();
+  ctx.clearRect(0, 0, VIDEO_W, VIDEO_H);
+  ctx.drawImage(video, 0, 0, VIDEO_W, VIDEO_H);
+  for (const h of hands) {
+    const pts = h.landmarks.map((p) => ({ x: p.x * VIDEO_W, y: p.y * VIDEO_H }));
+    ctx.strokeStyle = h.handedness === 'Left' ? 'rgba(79,209,197,.95)' : 'rgba(246,173,85,.95)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (const [a, b] of CONNECTIONS) { ctx.moveTo(pts[a].x, pts[a].y); ctx.lineTo(pts[b].x, pts[b].y); }
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    for (const p of pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2); ctx.fill(); }
+    const tip = pts[4], idx = pts[8];
+    ctx.strokeStyle = '#34d17b'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(tip.x, tip.y); ctx.lineTo(idx.x, idx.y); ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(0, 0, 300, 22);
+  ctx.fillStyle = '#8ef'; ctx.font = '12px monospace';
+  ctx.fillText(`t=${(ts / 1000).toFixed(2)}s hands=${hands.length}`, 6, 15);
+  ctx.restore();
+}
+
+async function main() {
+  const { HandIdentityManager } = await import(BASE + '/src/camera/HandIdentityManager.ts');
+  const { GestureDetector } = await import(BASE + '/src/camera/GestureDetector.ts');
+  const fileset = await FilesetResolver.forVisionTasks(BASE + '/wasm');
+  const landmarker = await HandLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: BASE + '/models/hand_landmarker.task', delegate: 'GPU' },
+    runningMode: 'VIDEO',
+    numHands: 2,
+    minHandDetectionConfidence: 0.35,
+    minHandPresenceConfidence: 0.35,
+    minTrackingConfidence: 0.35
+  });
+  const identity = new HandIdentityManager(4, 0.55);
+  const gestures = {
+    Left: new GestureDetector({ startThreshold: 0.28, releaseThreshold: 0.42, stabilizeFrames: 2, smoothing: 0.45, aspectRatio: 4 / 3 }),
+    Right: new GestureDetector({ startThreshold: 0.28, releaseThreshold: 0.42, stabilizeFrames: 2, smoothing: 0.45, aspectRatio: 4 / 3 })
+  };
+
+  await video.play();
+  say('playing…');
+  const frames = audit.frames;
+  let lastTs = -1;
+  let lastVideoTime = -1;
+  let flipCount = 0;
+  let lastRawLabel = null;
+  const overrideCounts = {};
+  let pinchReleases = 0;
+  let inferMsSum = 0, inferN = 0;
+  let zeroHandRanges = [];
+  let zeroStart = null;
+
+  const sample = () => {
+    try { sampleInner(); } catch (err) {
+      audit.error = 'sample: ' + (err?.message ?? String(err));
+      audit.ready = true; audit.done = true;
+      say('SAMPLE ERROR: ' + audit.error);
+    }
+  };
+  const sampleInner = () => {
+    const vt = video.currentTime;
+    if (vt === lastVideoTime) { schedule(); return; }
+    lastVideoTime = vt;
+    const ts = Math.max(Math.round(vt * 1000), lastTs + 1);
+    lastTs = ts;
+    const t0 = performance.now();
+    const res = landmarker.detectForVideo(video, ts);
+    const inferMs = performance.now() - t0;
+    inferMsSum += inferMs; inferN++;
+    const rawHands = [];
+    const list = res.landmarks ?? [];
+    const handed = res.handedness ?? res.handednesses ?? [];
+    for (let i = 0; i < list.length; i++) {
+      const cat = handed[i]?.[0];
+      rawHands.push({
+        landmarks: list[i],
+        worldLandmarks: (res.worldLandmarks ?? [])[i] ?? null,
+        handedness: cat?.categoryName === 'Left' ? 'Left' : 'Right',
+        handednessConfidence: Number.isFinite(cat?.score) ? cat.score : 0,
+        timestamp: ts
+      });
+    }
+    if (lastRawLabel !== null && rawHands.length === 1 && rawHands[0].handedness !== lastRawLabel) flipCount++;
+    lastRawLabel = rawHands.length === 1 ? rawHands[0].handedness : null;
+    const resolved = identity.resolve({ hands: rawHands, stale: false, heldMs: 0, error: false, timestamp: ts });
+    const reason = resolved.identityDebug?.overrideReason ?? null;
+    if (reason) overrideCounts[reason] = (overrideCounts[reason] ?? 0) + 1;
+
+    const perHand = {};
+    for (const role of ['Left', 'Right']) {
+      const rh = role === 'Left' ? resolved.left : resolved.right;
+      const g = gestures[role];
+      const st = rh ? g.update(rh.landmarks, undefined, ts) : g.update(null, undefined, ts);
+      if (st.justReleased) pinchReleases++;
+      perHand[role] = rh ? {
+        pinching: st.pinching,
+        dist: Number.isFinite(st.normalizedDistance) ? +st.normalizedDistance.toFixed(3) : null,
+        scale: st.handScale != null ? +st.handScale.toFixed(3) : null,
+        rawDist: st.rawNormalizedDistance != null ? +st.rawNormalizedDistance.toFixed(3) : null
+      } : null;
+    }
+
+    if (rawHands.length === 0 && zeroStart === null) zeroStart = ts;
+    if (rawHands.length > 0 && zeroStart !== null) { zeroHandRanges.push([zeroStart, ts]); zeroStart = null; }
+
+    frames.push({
+      t: ts,
+      n: rawHands.length,
+      raw: rawHands.map((h) => ({
+        label: h.handedness,
+        score: +h.handednessConfidence.toFixed(3),
+        wrist: [+h.landmarks[0].x.toFixed(3), +h.landmarks[0].y.toFixed(3)]
+      })),
+      assigned: { left: !!resolved.left, right: !!resolved.right },
+      override: reason,
+      hands: perHand,
+      inferMs: +inferMs.toFixed(1)
+    });
+    drawSkeleton(rawHands, ts);
+    if (frames.length % 30 === 0) say(`frame ${frames.length} t=${(vt).toFixed(1)}s n=${rawHands.length}`);
+    schedule();
+  };
+
+  const schedule = () => {
+    if (video.ended || video.paused) { finish(); return; }
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => sample());
+    else requestAnimationFrame(sample);
+  };
+  const finish = () => {
+    if (zeroStart !== null) zeroHandRanges.push([zeroStart, lastTs]);
+    const confs = frames.flatMap((f) => f.raw.map((h) => h.score));
+    audit.summary = {
+      totalFrames: frames.length,
+      durationSec: +(lastTs / 1000).toFixed(2),
+      framesWithZeroHands: frames.filter((f) => f.n === 0).length,
+      zeroHandRangesSec: zeroHandRanges.map(([a, b]) => [+(a / 1000).toFixed(2), +(b / 1000).toFixed(2)]),
+      rawLabelFlips: flipCount,
+      overrideCounts,
+      pinchReleases,
+      confidenceMin: confs.length ? +Math.min(...confs).toFixed(3) : null,
+      confidenceAvg: confs.length ? +(confs.reduce((s, v) => s + v, 0) / confs.length).toFixed(3) : null,
+      inferMsAvg: inferN ? +(inferMsSum / inferN).toFixed(1) : null,
+      meta: audit.meta
+    };
+    audit.done = true;
+    say('DONE ' + JSON.stringify(audit.summary));
+  };
+  video.addEventListener('ended', finish);
+  schedule();
+}
+
+async function boot() {
+  try { await main(); }
+  catch (err) {
+    audit.error = 'harness: ' + (err?.message ?? String(err));
+    audit.ready = true; audit.done = true;
+    say('BOOT ERROR: ' + audit.error);
+  }
+}
+if (video.readyState >= 1) boot();
+else video.addEventListener('loadedmetadata', () => boot(), { once: true });
+video.addEventListener('error', () => { audit.done = true; }, { once: true });
+</script>
+</body>
+</html>
