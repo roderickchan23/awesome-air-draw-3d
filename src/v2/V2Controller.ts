@@ -11,6 +11,7 @@ import { SpatialController, type SpatialControllerStatus } from '../spatial/Spat
 import { SpatialDrawingManager } from '../spatial/SpatialDrawingManager';
 import { CoordinateFrame, FRAME_GIZMO_SIZE, type FrameAxis } from '../spatial/CoordinateFrame';
 import { AxisGrabController } from '../spatial/AxisGrabController';
+import { HandZoomController, type HandZoomUpdateResult } from '../spatial/HandZoomController';
 import { ContourManager } from '../geometry/ContourManager';
 import { repairOverlappingContours, type RepairedPolygon } from '../geometry/ContourRepair';
 import { ContourManagerPanel, type ContourPanelAction } from '../ui/ContourManagerPanel';
@@ -149,6 +150,10 @@ export class V2Controller {
   /** 上次同步工作区边界盒的尺寸指纹（避免每帧重建 Box3Helper）。 */
   private lastWorkspaceBoxKey = '';
   private lastPalmWidth = 0;
+  /** V2.4.5 五指缩放控制器（纯逻辑；抓轴优先，缩放为视口操作）。 */
+  private readonly handZoom = new HandZoomController();
+  /** 上一帧 tick 时间戳（毫秒），用于按时间缩放。 */
+  private lastTickNowMs = 0;
   /** 最近一帧的双手状态（供归中事件重建抓轴基准；不替代每帧状态更新）。 */
   private lastBimanualState: BimanualState | null = null;
   private lastUiUpdate = 0;
@@ -288,6 +293,8 @@ export class V2Controller {
     this.orientedCurrent = [];
     this.captureActive = false;
     this.axisGrab.reset();
+    this.handZoom.reset();
+    this.overlay?.setZoomIndicator(false, 100);
     this.frameDragDelta.identity();
     this.dragCreatedRotations.clear();
     this.planeTipScreen = null;
@@ -344,6 +351,8 @@ export class V2Controller {
       this.spatialSettingsPanel.setCalibration(this.spatialDrawing.depthEstimator.state);
       this.renderStrokePanel();
       this.axisGrab.reset();
+      this.handZoom.reset();
+      this.overlay?.setZoomIndicator(false, 100);
       this.overlay?.setAxisHighlight(null, false);
       this.toolbar.setHistory(this.strokeDoc.canUndo, this.strokeDoc.canRedo);
       // Vision Pro-style immediacy: entering Spatial starts tracking right away.
@@ -1170,6 +1179,21 @@ export class V2Controller {
       // V2.4.3：背景淡化 0~80% → 遮罩不透明度 0~0.8（纯视觉层，不影响推理输入）。
       this.overlay?.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
     }
+    if (key === 'handZoomSpeed') {
+      // V2.4.5：五指缩放速率（1/s），参数范围由输入框 min/max 与本处夹紧双保险。
+      const speed = Number.isFinite(this.spatialSettings.handZoomSpeed)
+        ? Math.min(2, Math.max(0.05, this.spatialSettings.handZoomSpeed))
+        : 0.45;
+      this.spatialSettings.handZoomSpeed = speed;
+      this.handZoom.configure({ speed });
+    }
+    if (key === 'handZoomEnabled') {
+      // 关闭时立即退出缩放模式并隐藏指示徽标；已应用的相机缩放保留（视口状态）。
+      if (!this.spatialSettings.handZoomEnabled) {
+        this.handZoom.reset();
+        this.overlay?.setZoomIndicator(false, 100);
+      }
+    }
     this.spatialDrawing.configure(
       {
         widthMm: this.spatialSettings.workspaceWidthMm,
@@ -1350,6 +1374,8 @@ export class V2Controller {
     // 若正抓到一半轴：先把这一段的旋转烘焙进笔画与模型，避免视觉位置与文档不一致
     if (1 - Math.abs(this.frameDragDelta.w) > 1e-9) this.commitFrameRotation();
     this.axisGrab.reset();
+    this.handZoom.reset();
+    this.overlay?.setZoomIndicator(false, 100);
     this.frameDragDelta.identity();
     this.dragCreatedRotations.clear();
     this.toolbar.setCaptureState(false);
@@ -1504,6 +1530,8 @@ export class V2Controller {
       // 而不是像以前那样一丢帧就释放（V2.3.4）。
       trackingAvailable: left.detected,
       trackingLostForMs: left.detected ? 0 : left.heldMs,
+      // V2.4.5：左手五指缩放激活期间不允许开始新的抓取（交互优先级）。
+      grabSuppressed: this.spatialSettings.handZoomEnabled && this.handZoom.state === 'ACTIVE',
       timeSec: nowMs / 1000
     });
     if (res.delta) this.applyFrameRotationDelta(res.delta);
@@ -1560,6 +1588,11 @@ export class V2Controller {
   /** Per-frame update; called from the main render loop. */
   tick(now: number): void {
     if (this.disposed) return;
+    // V2.4.5：帧间隔用于按时间缩放（帧率无关）；首帧/异常间隔被夹紧。
+    const dtSec = this.lastTickNowMs > 0
+      ? Math.min(0.1, Math.max(0.0005, (now - this.lastTickNowMs) / 1000))
+      : 1 / 60;
+    this.lastTickNowMs = now;
     if (this.mode !== 'spatial' && !this.orientedSketchActive) return;
     const tracker = this.host.getTracker();
     const cm = this.host.getCameraManager();
@@ -1643,6 +1676,24 @@ export class V2Controller {
         }
         // 左手：拇指+食指捏住 X / Y / Z 轴拖动 → 相对旋转坐标系（原点锁定，三轴整体联动）
         controllerStatus = this.updateAxisGrab(left, overlay, now);
+        // V2.4.5 左手五指张合缩放（抓轴优先：拖轴期间缩放让位；缩放期间抑制新抓取）。
+        // 仅视口操作：只改相机距离，不改笔画 / 文档 / 网格 / 导出坐标。
+        let zoomResult: HandZoomUpdateResult | null = null;
+        if (this.spatialSettings.handZoomEnabled && overlay) {
+          zoomResult = this.handZoom.update({
+            hand: left.detected
+              ? { detected: true, heldMs: left.heldMs, landmarks: left.landmarks, handednessConfidence: left.handednessConfidence, pinching: left.pinch.pinching }
+              : null,
+            axisDragActive: this.axisGrab.dragState !== 'IDLE',
+            dtSec,
+            timeSec: now / 1000
+          });
+          if (zoomResult.zoomFactor !== 1) overlay.zoomByFactor(zoomResult.zoomFactor);
+          overlay.setZoomIndicator(zoomResult.state === 'ACTIVE', overlay.cameraZoomPercent);
+        } else {
+          this.handZoom.reset();
+          overlay?.setZoomIndicator(false, 100);
+        }
         // V2.4.3 诊断面板刷新（150ms 节流；仅在 ?debugHands=1 时有内容）。
         if (this.handDebugEnabled && now - this.lastUiUpdate > 150) {
           this.updateHandDebugPanel(state);

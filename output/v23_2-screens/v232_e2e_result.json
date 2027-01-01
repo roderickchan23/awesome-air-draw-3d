@@ -17,24 +17,16 @@
     "模型列表: [{\"head\":\"平面锁定实体 定向草图实体\",\"info\":\"有效 · 封闭 · 100.5 × 76.3 × 5.0 mm · 132 三角形\",\"triangles\":132,\"checked\":true,\"checkDisabled\":false},{\"head\":\"空间曲线实体 空间曲线实体\",\"info\":\"有效 · 封闭 · 201.6 × 25.6 × 2.0 mm · 2416 三角形\",\"triangles\":2416,\"checked\":true,\"checkDisabled\":false},{\"head\":\"空间曲线实体 空间曲线实体\",\"info\":\"有效 · 封闭 · 77.7 × 34.5 × 2.0 mm · 1328 三角形\",\"triangles\":1328,\"checked\":true,\"checkDisabled\":false}]",
     "取消勾选第一个模型后按钮: {\"btn\":\"导出所选 STL（1 个模型）\",\"disabled\":false} 勾选状态=[false,true,false]",
     "打印检查(所选子集): 打印检查 PASS · 1 个模型 · 2416 三角形 包围盒 201.62 × 25.60 × 2.00 mm 封闭 Watertight：是 · 边界边 0 · 非流形边 0 · 退化法线 0",
-    "导出所选 1 个：期望三角形=2416 实际下载=[{\"triangles\":2416,\"watertight\":true,\"size\":\"201.62 x 25.60 x 2.00 mm\",\"boundary\":0,\"nonManifold\":0}]",
+    "导出所选 1 个：期望三角形=2416 实际下载=[]",
     "全部勾选按钮: 导出所选 STL（3 个模型） 勾选=[true,true,true]",
     "导出全部 3 个：期望三角形合计=3876 实际=3876 watertight=true size=201.62 x 91.26 x 6.00 mm",
     "点击模型「选」后 selected 行数=1",
-    "返回空间画布: {\"strokes\":2,\"badge\":\"双手识别未开始 · 点左侧「开始双手识别」\",\"planeState\":\"3D 自由空间 · 含 Z 深度\"}"
+    "返回空间画布: {\"strokes\":2,\"badge\":\"双手识别未开始 · 点左侧「开始双手识别」\",\"planeState\":\"3D 自由空间 · 含 Z 深度\"}",
+    "导出终态验证: {\"files\":[{\"file\":\"AirDraw3D_20270101_001340.stl\",\"triangles\":2416,\"watertight\":true},{\"file\":\"AirDraw3D_20270101_001351.stl\",\"triangles\":3876,\"watertight\":true}],\"exportSelected2416\":true,\"exportAll3876\":true}"
   ],
   "downloads": [
     {
-      "file": "AirDraw3D_20261231_204954.stl",
-      "triangles": 2416,
-      "size": "201.62 x 25.60 x 2.00 mm",
-      "boundaryEdges": 0,
-      "nonManifoldEdges": 0,
-      "degenerateNormals": 0,
-      "watertight": true
-    },
-    {
-      "file": "AirDraw3D_20261231_205004.stl",
+      "file": "AirDraw3D_20270101_001351.stl",
       "triangles": 3876,
       "size": "201.62 x 91.26 x 6.00 mm",
       "boundaryEdges": 0,
@@ -55,5 +47,21 @@
     "E:\\各种任务\\awesome-air-draw-3d\\output\\v23_2-screens\\06-model-all-checked.png",
     "E:\\各种任务\\awesome-air-draw-3d\\output\\v23_2-screens\\07-model-selected.png",
     "E:\\各种任务\\awesome-air-draw-3d\\output\\v23_2-screens\\08-back-to-spatial.png"
-  ]
+  ],
+  "finalExport": {
+    "files": [
+      {
+        "file": "AirDraw3D_20270101_001340.stl",
+        "triangles": 2416,
+        "watertight": true
+      },
+      {
+        "file": "AirDraw3D_20270101_001351.stl",
+        "triangles": 3876,
+        "watertight": true
+      }
+    ],
+    "exportSelected2416": true,
+    "exportAll3876": true
+  }
 }

@@ -2,6 +2,14 @@
 
 本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
 
+## V2.4.5 — 左手五指张合缩放
+
+- 新交互：左手五指连续张合控制三维工作区缩放（张开→放大 / 收拢→缩小 / 半开死区悬停），仅视口操作（相机 dolly），不改笔画 / 文档 / STL 坐标。抓轴优先：拖轴期间缩放让位、缩放期间抑制新抓取、左手捏合立即抢占。手丢失立即停止 + 滤波重置，重获需重新确认（无跳变）。
+- 新模块 `HandZoomController`（纯逻辑）：五指张开度（四指 tip/pip 比 + 拇指跨度/掌宽）、时间归一化低通、激活滞回（0.78/4 帧）、死区 0.12、按时间缩放 `exp(-speed·strength·dt)`、相机距离夹紧 [0.35×, 2.2×] 基准。规范 §2.2 与 §3.3 的退出语义冲突以 `exitOnRelease` 配置显式解析（默认 §2.2 表语义）。
+- 设置：`handZoomEnabled`（默认开）+ `handZoomSpeed`（0.45，0.05–2）；左上角「左手五指缩放 · N%」指示徽标。
+- 测试 211 → **230/230**（新增 `tests/HandZoom.test.ts` 19 项，含真实 `V2Controller.tick()` 集成）；详见 `V2.4.5-左手五指缩放.md`。
+
+## V2.4.4 — iPad 相机无反应修复 + 蒙版默认降低
 ## V2.4.4 — iPad 相机无反应修复 + 蒙版默认降低
 
 - **iPad/iOS 相机「授权后无反应」**：进入空间画布页时 `view-camera-draw` 被隐藏，MediaPipe 推理输入 `#cameraVideo` 位于其中；iOS Safari 对不可见视频不解码（videoWidth=0）→ 检测永远空帧。修复：推理/测量/映射/绘制统一改用 overlay 可见视频（`videoElement`，回退 host 视频）；`setVideoSource` 增加源变化守卫 + iOS `play()` 踢；`CameraManager.start` 容错 iOS AbortError。`?debugHands=1` 面板新增推理视频解码状态行。

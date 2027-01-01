@@ -369,5 +369,28 @@ try {
 } finally {
   if (ws) ws.close();
   chrome.kill('SIGKILL');
+  // V2.4.5：Chrome 偶发把 Blob 下载延迟到会话结束后才落盘（实测可拖 15s+）。
+  // 终态验证：等目录里凑齐两次导出的文件（最多 10s），按时间序解析并核对期望三角形数。
+  try {
+    const deadline = Date.now() + 10000;
+    let finalFiles = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
+    while (finalFiles.length < 2 && Date.now() < deadline) {
+      await new Promise((r2) => setTimeout(r2, 300));
+      finalFiles = fs.readdirSync(DOWNLOADS).filter((f) => f.endsWith('.stl'));
+    }
+    const parsed = finalFiles
+      .map((f) => ({ file: f, mtime: fs.statSync(path.join(DOWNLOADS, f)).mtimeMs, ...parseStl(path.join(DOWNLOADS, f)) }))
+      .sort((a, b) => a.mtime - b.mtime);
+    report.finalExport = {
+      files: parsed.map((p) => ({ file: p.file, triangles: p.triangles, watertight: p.watertight })),
+      exportSelected2416: parsed.length >= 1 && parsed[0].triangles === 2416 && parsed[0].watertight,
+      exportAll3876: parsed.length >= 2 && parsed[parsed.length - 1].triangles === 3876 && parsed[parsed.length - 1].watertight
+    };
+    report.steps.push(
+      '导出终态验证: ' + JSON.stringify(report.finalExport)
+    );
+  } catch (e2) {
+    report.steps.push('导出终态验证失败: ' + e2.message);
+  }
   console.log(JSON.stringify(report, null, 2));
 }

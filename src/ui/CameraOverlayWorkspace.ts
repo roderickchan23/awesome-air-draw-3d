@@ -4,6 +4,7 @@ import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { CameraOverlayMapper } from '../spatial/CameraOverlayMapper';
 import { CameraProjection } from '../spatial/CameraProjection';
+import { CAMERA_MIN_FACTOR, CAMERA_MAX_FACTOR } from '../spatial/HandZoomController';
 import { createAxisGizmo, FRAME_GIZMO_SIZE, AXIS_BASE_COLORS, AXIS_HIGHLIGHT_COLORS, type FrameAxis } from '../spatial/CoordinateFrame';
 import type { HandRuntimeState } from '../camera/HandStateManager';
 
@@ -67,6 +68,10 @@ export class CameraOverlayWorkspace {
   readonly workspaceWidthMm: number;
   readonly workspaceHeightMm: number;
   readonly workspaceDepthMm: number;
+  /** 构造时的相机基准距离（= 工作区深度）；五指缩放的 100% 参考点（V2.4.5）。 */
+  readonly baseCameraDistance: number;
+  private zoomBadge: HTMLDivElement | null = null;
+  private zoomBadgeActive = false;
 
   constructor(
     container: HTMLElement,
@@ -122,6 +127,7 @@ export class CameraOverlayWorkspace {
     // dist = 深度边界 → fovY = 2·atan((H/2)/dist)，使虚拟相机透视与
     // 摄像头画面粗略匹配（真实内参未知，属文档化的近似投影）。
     const dist = Math.max(options.workspaceDepthMm, 60);
+    this.baseCameraDistance = dist;
     const fovYRad = 2 * Math.atan(options.workspaceHeightMm / 2 / dist);
     const fovDeg = THREE.MathUtils.radToDeg(fovYRad);
     this.camera = new THREE.PerspectiveCamera(
@@ -315,6 +321,62 @@ export class CameraOverlayWorkspace {
   visibleWidthAtZ0(): number {
     const viewH = 2 * Math.abs(this.camera.position.z) * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
     return viewH * this.aspect();
+  }
+
+  // ------------------------------------------------------------------
+  // V2.4.5 五指缩放：相机 dolly（视口操作，不改世界坐标 / 笔画 / 导出）
+  // ------------------------------------------------------------------
+
+  /** 当前相机距离（mm）。 */
+  get cameraDistance(): number {
+    return this.camera.position.z;
+  }
+
+  /** 当前缩放百分比（基准距离 ÷ 当前距离；>100% = 放大）。 */
+  get cameraZoomPercent(): number {
+    const pct = (this.baseCameraDistance / Math.max(1e-6, this.camera.position.z)) * 100;
+    return Math.max(1, Math.min(999, pct));
+  }
+
+  /**
+   * 相机距离乘以 factor（<1 放大 / >1 缩小），夹紧在
+   * [base×CAMERA_MIN_FACTOR, base×CAMERA_MAX_FACTOR]。每帧由五指缩放调用。
+   */
+  zoomByFactor(factor: number): void {
+    if (!Number.isFinite(factor) || factor <= 0 || factor === 1) return;
+    const min = this.baseCameraDistance * CAMERA_MIN_FACTOR;
+    const max = this.baseCameraDistance * CAMERA_MAX_FACTOR;
+    const z = THREE.MathUtils.clamp(this.camera.position.z * factor, min, max);
+    if (Math.abs(z - this.camera.position.z) <= 1e-9) return;
+    this.camera.position.z = z;
+    this.camera.updateMatrixWorld();
+  }
+
+  /** 缩放复位到基准（100%）。 */
+  resetCameraZoom(): void {
+    this.camera.position.z = this.baseCameraDistance;
+    this.camera.updateMatrixWorld();
+  }
+
+  /**
+   * 五指缩放指示徽标（左上角，样式与 capture-badge 一致；不拦截任何事件）。
+   * active=false 时隐藏。
+   */
+  setZoomIndicator(active: boolean, zoomPercent: number): void {
+    if (!this.zoomBadge) {
+      this.zoomBadge = document.createElement('div');
+      this.zoomBadge.className = 'zoom-badge';
+      this.container.appendChild(this.zoomBadge);
+    }
+    const show = active && Number.isFinite(zoomPercent);
+    this.zoomBadge.textContent = show ? `左手五指缩放 · ${Math.round(zoomPercent)}%` : '';
+    this.zoomBadge.classList.toggle('active', show);
+    this.zoomBadge.style.display = show ? 'block' : 'none';
+    this.zoomBadgeActive = show;
+  }
+
+  get zoomIndicatorActive(): boolean {
+    return this.zoomBadgeActive;
   }
 
   // ------------------------------------------------------------------

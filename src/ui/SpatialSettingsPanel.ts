@@ -14,6 +14,10 @@ export interface SpatialSettings {
   showSmoothedStroke: boolean;
   /** V2.4.3：摄像头画面上的白色淡化遮罩不透明度（%，0 = 关闭，最大 80）。 */
   backgroundMaskOpacity: number;
+  /** V2.4.5：左手五指张合缩放开关。 */
+  handZoomEnabled: boolean;
+  /** V2.4.5：全开度时的缩放速率（1/秒；距离 *= exp(-speed·strength·dt)）。 */
+  handZoomSpeed: number;
 }
 
 export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
@@ -28,7 +32,9 @@ export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
   radialSegments: 8,
   showOriginalStroke: true,
   showSmoothedStroke: true,
-  backgroundMaskOpacity: 30
+  backgroundMaskOpacity: 30,
+  handZoomEnabled: true,
+  handZoomSpeed: 0.45
 };
 
 export type SpatialSettingsAction =
@@ -57,6 +63,8 @@ const TEMPLATE = `
 </div>
 <div class="report-box" id="calibrationReport">未标定</div>
 <label class="field"><span>背景淡化 <b id="bgMaskLabel">30%</b></span><input type="range" min="0" max="80" step="5" data-s="backgroundMaskOpacity" /></label>
+<label class="check-row"><input type="checkbox" data-s="handZoomEnabled" /> 左手五指张合缩放（张开→放大 / 收拢→缩小，抓轴优先）</label>
+<label class="field"><span>五指缩放速度 (1/s)</span><input type="number" step="0.05" min="0.05" max="2" data-s="handZoomSpeed" /></label>
 <label class="field"><span>管状直径 (mm)</span><input type="number" step="0.2" min="0.5" max="20" data-s="tubeDiameterMm" /></label>
 <label class="field"><span>平滑强度 <b id="spSmoothLabel">35%</b></span><input type="range" min="0" max="100" step="1" data-s="smoothingLevel" /></label>
 <details class="adv-details">

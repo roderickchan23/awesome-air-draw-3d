@@ -385,6 +385,11 @@ class FakeOverlay {
   setAxisHighlight(): void {}
   setCursor(): void {}
   setBrushTip(): void {}
+  zoomCalls: number[] = [];
+  zoomByFactor(f: number): void { this.zoomCalls.push(f); }
+  get cameraZoomPercent(): number { return 100; }
+  setZoomIndicator(active: boolean, percent: number): void { this.zoomIndicator = { active, percent }; }
+  zoomIndicator: { active: boolean; percent: number } = { active: false, percent: 100 };
   setCursorState(): void {}
   setPreviewLine(): void {}
   dispose(): void {}

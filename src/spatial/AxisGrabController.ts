@@ -34,6 +34,11 @@ export interface AxisGrabInput {
    * 不提供时由控制器用自己的计时（timeSec）兜底。
    */
   trackingLostForMs?: number;
+  /**
+   * V2.4.5：true 时抑制「新的抓取」（左手五指缩放激活期间，交互优先级：
+   * 缩放进行中不允许开始抓轴）。对已抓住的拖动无影响。
+   */
+  grabSuppressed?: boolean;
   /** 时间戳（秒），用于拖动点平滑；缺省按 60fps 自增。 */
   timeSec?: number;
 }
@@ -356,8 +361,8 @@ export class AxisGrabController {
       return result;
     }
 
-    // --- 未抓住：捏合且指尖命中某根轴 → 开始抓取 ---
-    if (input.pinch && candidate && mid) {
+    // --- 未抓住：捏合且指尖命中某根轴 → 开始抓取（缩放激活期间被抑制，V2.4.5） ---
+    if (input.pinch && candidate && mid && !input.grabSuppressed) {
       const r0 = dist2D(mid, input.origin);
       this.ballRadiusPx = Math.max(r0, this.cfg.minBallRadiusPx);
       this.dir = virtualBallDirection(mid, input.origin, this.ballRadiusPx);

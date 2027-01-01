@@ -187,6 +187,12 @@ class FakeOverlay {
   setAxisHighlight(axis: FrameAxis | null, grabbed = false): void { this.axisHighlight = { axis, grabbed }; }
   setCursor(point: THREE.Vector3 | null): void { this.cursorPoint = point ? point.clone() : null; }
   setBrushTip(point: { x: number; y: number } | null): void { this.brushTip = point ? { ...point } : null; }
+  // V2.4.5 五指缩放接口（fake 记录调用，供测试断言）
+  zoomCalls: number[] = [];
+  zoomByFactor(f: number): void { this.zoomCalls.push(f); }
+  get cameraZoomPercent(): number { return 100; }
+  setZoomIndicator(active: boolean, percent: number): void { this.zoomIndicator = { active, percent }; }
+  zoomIndicator: { active: boolean; percent: number } = { active: false, percent: 100 };
   setCursorState(): void {}
   setPreviewLine(points: readonly THREE.Vector3[] | null): void {
     this.previewLinePoints = points ? points.map((p) => p.clone()) : null;

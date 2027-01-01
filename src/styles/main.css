@@ -155,6 +155,19 @@ body {
   border: 1px solid #475569; border-radius: 3px; padding: 4px 8px;
   pointer-events: none; white-space: nowrap;
 }
+/* V2.4.5 五指缩放指示徽标（左上角；不拦截事件，不遮挡绘制区） */
+.zoom-badge {
+  position: absolute; top: 8px; left: 10px; z-index: 5;
+  font-size: 10px; color: #e2e8f0; background: rgba(13, 19, 27, 0.82);
+  border: 1px solid #475569; border-radius: 3px; padding: 4px 8px;
+  pointer-events: none; white-space: nowrap;
+}
+.zoom-badge.active {
+  border-color: #22a6c7; color: #a7f3d0;
+}
+.zoom-badge.active::before {
+  content: "⤢"; margin-right: 5px; color: #48bb78;
+}
 .capture-badge::before {
   content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: #94a3b8; margin-right: 6px; vertical-align: 1px;
