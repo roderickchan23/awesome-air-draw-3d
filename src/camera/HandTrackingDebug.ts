@@ -61,18 +61,23 @@ export interface HandTrackingDebug {
     videoWidth: number;
     videoHeight: number;
   };
-  /** V2.5：左手五指缩放诊断（?debugHands=1）。 */
+  /** V2.5：左手手势式缩放诊断（?debugHands=1）。 */
   zoom?: {
-    state: string;
+    stablePose: string;
+    pendingPose: string | null;
+    pendingHeldMs: number;
+    pose: string;
     rawOpenness: number;
     filteredOpenness: number;
-    strength: number;
+    event: string | null;
     zoomFactor: number;
+    animating: boolean;
     fingers: number[];
     palmScale: number;
     rejected: string | null;
-    enterThreshold: number;
-    neutralOpenness: number;
+    openThreshold: number;
+    closedThreshold: number;
+    step: number;
     videoAspect: number;
   };
 }
@@ -124,22 +129,21 @@ export function formatHandTrackingDebug(d: HandTrackingDebug): string {
   }
   if (d.zoom) {
     const z = d.zoom;
-    const dir = z.strength > 0 ? 'IN' : z.strength < 0 ? 'OUT' : 'STOP';
-    const speed = z.zoomFactor !== 1 ? `${Math.abs(1 - z.zoomFactor).toFixed(4)}/frame` : '0';
+    lines.push(`LEFT HAND ZOOM DEBUG (gesture)`);
     lines.push(
-      `LEFT HAND ZOOM DEBUG`
+      `  stable=${z.stablePose} pending=${z.pendingPose ?? '-'}(${Math.round(z.pendingHeldMs)}ms) pose=${z.pose} rejected=${z.rejected ?? 'none'}`
     );
     lines.push(
-      `  state=${z.state} rejected=${z.rejected ?? 'none'} palmScale=${z.palmScale.toFixed(3)} aspect=${z.videoAspect.toFixed(3)}`
+      `  palmScale=${z.palmScale.toFixed(3)} aspect=${z.videoAspect.toFixed(3)} animating=${z.animating}`
     );
     lines.push(
       `  openness raw=${z.rawOpenness.toFixed(3)} filtered=${z.filteredOpenness.toFixed(3)} ` +
-      `(enter>=${z.enterThreshold.toFixed(2)} neutral=${z.neutralOpenness.toFixed(2)})`
+      `(closed<=${z.closedThreshold.toFixed(2)} open>=${z.openThreshold.toFixed(2)} step=${z.step.toFixed(2)})`
     );
     lines.push(
-      `  fingers[i,m,r,l,t]=${z.fingers.map((v) => v.toFixed(2)).join(',')}`
+      `  fingers[i,m,r,l,t]=${z.fingers.map((v) => v.toFixed(2)).join(',')} ` +
+      `lastEvent=${z.event ?? 'none'} frameFactor=${z.zoomFactor === 1 ? '1' : z.zoomFactor.toFixed(4)}`
     );
-    lines.push(`  zoom dir=${dir} strength=${z.strength.toFixed(3)} speed=${speed}`);
   }
   return lines.join('\n');
 }

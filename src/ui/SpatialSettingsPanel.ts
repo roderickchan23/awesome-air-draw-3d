@@ -14,10 +14,20 @@ export interface SpatialSettings {
   showSmoothedStroke: boolean;
   /** V2.4.3：摄像头画面上的白色淡化遮罩不透明度（%，0 = 关闭，最大 80）。 */
   backgroundMaskOpacity: number;
-  /** V2.4.5：左手五指张合缩放开关。 */
+  /** V2.5：左手手势式增量缩放开关（一次姿态转换 = 一次固定比例缩放）。 */
   handZoomEnabled: boolean;
-  /** V2.4.5：全开度时的缩放速率（1/秒；距离 *= exp(-speed·strength·dt)）。 */
-  handZoomSpeed: number;
+  /** V2.5：每次手势的缩放步长（0.20 = 放大 20% / 缩小 ÷0.8 可还原）。 */
+  handZoomStep: number;
+  /** V2.5：OPEN 姿态阈值（张开度 ≥ 该值判为张开手）。 */
+  handZoomOpenThreshold: number;
+  /** V2.5：CLOSED 姿态阈值（≤ 该值判为闭合手）。 */
+  handZoomClosedThreshold: number;
+  /** V2.5：姿态稳定确认时长（ms）。 */
+  handZoomStableMs: number;
+  /** V2.5：事件冷却（ms）。 */
+  handZoomCooldownMs: number;
+  /** V2.5：单次缩放动画时长（ms）。 */
+  handZoomAnimMs: number;
 }
 
 export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
@@ -34,7 +44,12 @@ export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
   showSmoothedStroke: true,
   backgroundMaskOpacity: 30,
   handZoomEnabled: true,
-  handZoomSpeed: 0.45
+  handZoomStep: 0.20,
+  handZoomOpenThreshold: 0.85,
+  handZoomClosedThreshold: 0.78,
+  handZoomStableMs: 180,
+  handZoomCooldownMs: 350,
+  handZoomAnimMs: 250
 };
 
 export type SpatialSettingsAction =
@@ -63,8 +78,8 @@ const TEMPLATE = `
 </div>
 <div class="report-box" id="calibrationReport">未标定</div>
 <label class="field"><span>背景淡化 <b id="bgMaskLabel">30%</b></span><input type="range" min="0" max="80" step="5" data-s="backgroundMaskOpacity" /></label>
-<label class="check-row"><input type="checkbox" data-s="handZoomEnabled" /> 左手五指张合缩放（张开→放大 / 收拢→缩小，抓轴优先）</label>
-<label class="field"><span>五指缩放速度 (1/s)</span><input type="number" step="0.05" min="0.05" max="2" data-s="handZoomSpeed" /></label>
+<label class="check-row"><input type="checkbox" data-s="handZoomEnabled" /> 左手手势缩放（闭合→张开=放大 / 张开→闭合=缩小，每次一步，手不动则相机不动）</label>
+<label class="field"><span>每次缩放步长（0.2 = 20%）</span><input type="number" step="0.05" min="0.05" max="0.5" data-s="handZoomStep" /></label>
 <label class="field"><span>管状直径 (mm)</span><input type="number" step="0.2" min="0.5" max="20" data-s="tubeDiameterMm" /></label>
 <label class="field"><span>平滑强度 <b id="spSmoothLabel">35%</b></span><input type="range" min="0" max="100" step="1" data-s="smoothingLevel" /></label>
 <details class="adv-details">
@@ -80,6 +95,12 @@ const TEMPLATE = `
   <label class="field"><span>圆周分段</span><input type="number" step="1" min="4" max="24" data-s="radialSegments" /></label>
   <label class="check"><input type="checkbox" data-s="showOriginalStroke" /> <span>显示原始空间轨迹</span></label>
   <label class="check"><input type="checkbox" data-s="showSmoothedStroke" /> <span>显示平滑后轨迹</span></label>
+  <h3>手势缩放（高级）</h3>
+  <label class="field"><span>张开判定阈值（≥）</span><input type="number" step="0.01" min="0.5" max="0.98" data-s="handZoomOpenThreshold" /></label>
+  <label class="field"><span>闭合判定阈值（≤）</span><input type="number" step="0.01" min="0.05" max="0.6" data-s="handZoomClosedThreshold" /></label>
+  <label class="field"><span>姿态确认时长 (ms)</span><input type="number" step="10" min="50" max="1000" data-s="handZoomStableMs" /></label>
+  <label class="field"><span>事件冷却 (ms)</span><input type="number" step="10" min="100" max="2000" data-s="handZoomCooldownMs" /></label>
+  <label class="field"><span>缩放动画时长 (ms)</span><input type="number" step="10" min="80" max="1000" data-s="handZoomAnimMs" /></label>
   <p class="plain-hint">输出为「空间曲线实体 Spatial Curve Model」，具有真实管状直径与封闭端盖；不同于二维拉伸实体。</p>
 </details>
 `;

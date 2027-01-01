@@ -1189,16 +1189,35 @@ export class V2Controller {
       // V2.4.3：背景淡化 0~80% → 遮罩不透明度 0~0.8（纯视觉层，不影响推理输入）。
       this.overlay?.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
     }
-    if (key === 'handZoomSpeed') {
-      // V2.4.5：五指缩放速率（1/s），参数范围由输入框 min/max 与本处夹紧双保险。
-      const speed = Number.isFinite(this.spatialSettings.handZoomSpeed)
-        ? Math.min(2, Math.max(0.05, this.spatialSettings.handZoomSpeed))
-        : 0.45;
-      this.spatialSettings.handZoomSpeed = speed;
-      this.handZoom.configure({ speed });
+    if (key === 'handZoomStep' || key === 'handZoomOpenThreshold' || key === 'handZoomClosedThreshold' ||
+        key === 'handZoomStableMs' || key === 'handZoomCooldownMs' || key === 'handZoomAnimMs') {
+      // V2.5：手势式增量缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
+      const s = this.spatialSettings;
+      const step = Number.isFinite(s.handZoomStep) ? Math.min(0.5, Math.max(0.05, s.handZoomStep)) : 0.20;
+      s.handZoomStep = step;
+      const openThr = Number.isFinite(s.handZoomOpenThreshold) ? Math.min(0.98, Math.max(0.5, s.handZoomOpenThreshold)) : 0.85;
+      s.handZoomOpenThreshold = openThr;
+      const closedThr = Number.isFinite(s.handZoomClosedThreshold) ? Math.min(0.6, Math.max(0.05, s.handZoomClosedThreshold)) : 0.78;
+      s.handZoomClosedThreshold = Math.min(closedThr, openThr - 0.05);
+      s.handZoomClosedThreshold = Math.max(0.05, s.handZoomClosedThreshold);
+      const stableMs = Number.isFinite(s.handZoomStableMs) ? Math.min(1000, Math.max(50, s.handZoomStableMs)) : 180;
+      s.handZoomStableMs = stableMs;
+      const cooldownMs = Number.isFinite(s.handZoomCooldownMs) ? Math.min(2000, Math.max(100, s.handZoomCooldownMs)) : 350;
+      s.handZoomCooldownMs = Math.max(cooldownMs, stableMs);
+      s.handZoomCooldownMs = Math.min(s.handZoomCooldownMs, 2000);
+      const animMs = Number.isFinite(s.handZoomAnimMs) ? Math.min(1000, Math.max(80, s.handZoomAnimMs)) : 250;
+      s.handZoomAnimMs = animMs;
+      this.handZoom.configure({
+        step,
+        openThreshold: openThr,
+        closedThreshold: s.handZoomClosedThreshold,
+        stablePoseSec: stableMs / 1000,
+        cooldownSec: s.handZoomCooldownMs / 1000,
+        animationSec: animMs / 1000
+      });
     }
     if (key === 'handZoomEnabled') {
-      // 关闭时立即退出缩放模式并隐藏指示徽标；已应用的相机缩放保留（视口状态）。
+      // 关闭时复位手势状态机与动画并隐藏指示徽标；已应用的相机缩放保留（视口状态）。
       if (!this.spatialSettings.handZoomEnabled) {
         this.handZoom.reset();
         this.overlay?.setZoomIndicator(false, 100);
@@ -1540,8 +1559,9 @@ export class V2Controller {
       // 而不是像以前那样一丢帧就释放（V2.3.4）。
       trackingAvailable: left.detected,
       trackingLostForMs: left.detected ? 0 : left.heldMs,
-      // V2.4.5：左手五指缩放激活期间不允许开始新的抓取（交互优先级）。
-      grabSuppressed: this.spatialSettings.handZoomEnabled && this.handZoom.state === 'ACTIVE',
+      // V2.5 手势式缩放：不再抑制抓取——捏合在轴附近即真实抓轴（随时可用）；
+      // 拖轴期间手势状态机自行复位（axisDragActive），互不干扰。
+      grabSuppressed: false,
       timeSec: nowMs / 1000
     });
     if (res.delta) this.applyFrameRotationDelta(res.delta);
@@ -1686,8 +1706,9 @@ export class V2Controller {
         }
         // 左手：拇指+食指捏住 X / Y / Z 轴拖动 → 相对旋转坐标系（原点锁定，三轴整体联动）
         controllerStatus = this.updateAxisGrab(left, overlay, now);
-        // V2.4.5 左手五指张合缩放（抓轴优先：拖轴期间缩放让位；缩放期间抑制新抓取）。
-        // 仅视口操作：只改相机距离，不改笔画 / 文档 / 网格 / 导出坐标。
+        // V2.5 左手手势式增量缩放（抓轴优先：拖轴期间手势状态机复位）。
+        // 一次完整姿态转换（闭合→张开 / 张开→闭合）= 一次固定比例缩放（250ms 动画）；
+        // 手保持不动 → zoomFactor 恒为 1，相机绝不移动。仅视口操作。
         let zoomResult: HandZoomUpdateResult | null = null;
         if (this.spatialSettings.handZoomEnabled && overlay) {
           zoomResult = this.handZoom.update({
@@ -1697,7 +1718,7 @@ export class V2Controller {
             axisDragActive: this.axisGrab.dragState !== 'IDLE',
             dtSec,
             timeSec: now / 1000,
-            // V2.4.5 画幅修正：张开度按真实视频宽高比还原各向同性几何，
+            // V2.5 画幅修正：张开度按真实视频宽高比还原各向同性几何，
             // 标定（16:9 视频采样）在 4:3 / 16:9 摄像头下同样成立。
             videoAspect:
               inferenceVideo.videoWidth > 0 && inferenceVideo.videoHeight > 0
@@ -1705,7 +1726,7 @@ export class V2Controller {
                 : undefined
           });
           if (zoomResult.zoomFactor !== 1) overlay.zoomByFactor(zoomResult.zoomFactor);
-          overlay.setZoomIndicator(zoomResult.state === 'ACTIVE', overlay.cameraZoomPercent);
+          overlay.setZoomIndicator(zoomResult.animating, overlay.cameraZoomPercent);
         } else {
           this.handZoom.reset();
           overlay?.setZoomIndicator(false, 100);
