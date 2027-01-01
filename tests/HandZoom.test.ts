@@ -8,7 +8,7 @@ import { describe, it, before, after } from 'node:test';
 import * as THREE from 'three';
 import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 import { expect } from './assertHelpers';
-import { computeOpenness, HandZoomController, CAMERA_MIN_FACTOR, CAMERA_MAX_FACTOR } from '../src/spatial/HandZoomController';
+import { computeOpenness, HandZoomController, CAMERA_MIN_FACTOR, CAMERA_MAX_FACTOR, MIN_PALM_SCALE } from '../src/spatial/HandZoomController';
 import { AxisGrabController, type AxisGrabInput } from '../src/spatial/AxisGrabController';
 import { V2Controller, type V2Host } from '../src/v2/V2Controller';
 import { DEFAULT_SETTINGS } from '../src/utils/Constants';
@@ -77,6 +77,10 @@ function makeHandLM(ext: [number, number, number, number, number], rotateDeg = 0
 const OPEN: [number, number, number, number, number] = [1, 1, 1, 1, 1];
 const FIST: [number, number, number, number, number] = [0, 0, 0, 0, 0];
 const HALF: [number, number, number, number, number] = [0.5, 0.5, 0.5, 0.5, 0.5];
+/** 真实「捏合」姿势（四指伸直、拇指食指收拢）——实拍数据（画幅修正后）openness≈0.60-0.74。 */
+const PINCH_POSE: [number, number, number, number, number] = [0.15, 1, 1, 1, 0];
+/** 死区中心姿势（openness≈0.82 = neutralOpenness，strength≈0）。 */
+const NEUTRAL: [number, number, number, number, number] = [0.67, 0.67, 0.67, 0.67, 0.67];
 
 interface ZoomHand {
   detected: boolean;
@@ -116,7 +120,8 @@ function drive(
         : zoomHand(makeHandLM(f.ext), f.pinching ?? false, { heldMs: f.heldMs, detected: f.detected, conf: f.conf }),
       axisDragActive: false,
       dtSec: f.dt ?? 1 / 60,
-      timeSec: t / 1000
+      timeSec: t / 1000,
+      videoAspect: 1 // 合成手为各向同性构造 → 用 aspect=1 表达纯几何
     });
     dist = Math.min(max, Math.max(min, dist * last.zoomFactor));
     states.push(last.state);
@@ -149,14 +154,46 @@ describe('V2.4.5 五指张开度识别', () => {
     expect(last.zoomFactor).toBe(1);
   });
 
-  it('3. 四指伸展拇指收拢 → openness≈0.8 ≥ 0.78，仍可激活', () => {
+  it('3. 四指伸展拇指收拢 → openness≈0.8，落在捏合簇与全开簇之间的分隔带，不激活', () => {
     const ext: [number, number, number, number, number] = [1, 1, 1, 1, 0];
     const o = computeOpenness(makeHandLM(ext), 1);
-    expect(o.openness).toBeGreaterThan(0.78);
-    expect(o.openness).toBeLessThan(0.82);
+    // 真实标定：捏合姿势可达 0.777，全开簇 ≥0.917；0.8 位于分隔带（0.78-0.92）内
+    expect(o.openness).toBeGreaterThan(0.72);
+    expect(o.openness).toBeLessThan(0.84); // 低于激活线 0.84
     const ctl = new HandZoomController();
-    const { last } = drive(ctl, [{ ext }, { ext }, { ext }, { ext }]);
-    expect(last.state).toBe('ACTIVE');
+    const { last, states } = drive(ctl, Array.from({ length: 10 }, () => ({ ext })));
+    expect(states.every((s) => s === 'INACTIVE')).toBe(true);
+    expect(last.zoomFactor).toBe(1);
+  });
+
+  it('3b. 真实捏合姿势（openness≈0.6）不激活缩放——不与抓轴手势冲突', () => {
+    const o = computeOpenness(makeHandLM(PINCH_POSE), 1);
+    expect(o.openness).toBeGreaterThan(0.5);
+    expect(o.openness).toBeLessThan(0.78); // 真实捏合簇上沿 0.777
+    const ctl = new HandZoomController();
+    const { last, states } = drive(ctl, Array.from({ length: 10 }, () => ({ ext: PINCH_POSE })));
+    expect(states.every((st) => st === 'INACTIVE')).toBe(true);
+    expect(last.zoomFactor).toBe(1);
+  });
+
+  it('3c. 激活后收拢到捏合姿势 → strength < 0（真实缩小方向可达）', () => {
+    const ctl = new HandZoomController();
+    drive(ctl, [{ ext: OPEN }, { ext: OPEN }, { ext: OPEN }, { ext: OPEN }]);
+    // 平滑滤波需数帧收敛到捏合区间（0.6 + 0.4·0.75ⁿ → n=12 时 ≈0.613）
+    let res: ReturnType<HandZoomController['update']> | null = null;
+    for (let i = 0; i < 12; i++) {
+      res = ctl.update({
+        hand: zoomHand(makeHandLM(PINCH_POSE)),
+        axisDragActive: false,
+        dtSec: 1 / 60,
+        timeSec: 10 + i / 60,
+        videoAspect: 1
+      });
+      expect(res.state).toBe('ACTIVE'); // 捏合姿势 openness≈0.6 未触发退出（exitOnRelease=false）
+    }
+    expect(res!.strength).toBeLessThan(0); // 收拢 → 缩小
+    expect(res!.strength).toBeLessThan(-0.4); // 中等缩放速率（中性 0.82、增益 3.2）
+    expect(res!.zoomFactor).toBeGreaterThan(1);
   });
 
   it('4. 仅拇指伸展 → openness≈0.2，不激活', () => {
@@ -172,17 +209,17 @@ describe('V2.4.5 五指张开度识别', () => {
     const ctl = new HandZoomController();
     const { states } = drive(ctl, Array.from({ length: 10 }, () => ({ ext: HALF })));
     expect(states.every((s) => s === 'INACTIVE')).toBe(true);
-    // 先激活，再回落到半开（死区）：滤波收敛后 strength=0、无缩放、模式保持
+    // 先激活，再回到死区中心（中性姿势）：滤波收敛后 strength=0、无缩放、模式保持
     const ctl2 = new HandZoomController();
     const settled = drive(ctl2, [
       { ext: OPEN }, { ext: OPEN }, { ext: OPEN }, { ext: OPEN },
-      ...Array.from({ length: 20 }, () => ({ ext: HALF }))
+      ...Array.from({ length: 20 }, () => ({ ext: NEUTRAL }))
     ]);
     expect(settled.last.state).toBe('ACTIVE');
     expect(settled.last.strength).toBe(0);
     expect(settled.last.zoomFactor).toBe(1);
-    // 继续保持半开 → 距离完全不变（死区防抖）
-    const stable = drive(ctl2, Array.from({ length: 10 }, () => ({ ext: HALF })), settled.dist);
+    // 继续保持中性姿势 → 距离完全不变（死区防抖）
+    const stable = drive(ctl2, Array.from({ length: 10 }, () => ({ ext: NEUTRAL })), settled.dist);
     expect(stable.dist).toBe(settled.dist);
   });
 
@@ -198,6 +235,168 @@ describe('V2.4.5 五指张开度识别', () => {
     const a = computeOpenness(makeHandLM(OPEN), 1).openness;
     const b = computeOpenness(makeHandLM(OPEN).map((p) => ({ ...p, x: 1 - p.x })), 1).openness; // 水平镜像
     expect(Math.abs(a - b)).toBeLessThan(1e-9);
+  });
+
+  it('7b. 尺度不变性：手远离摄像头（画面占比缩小到 35%）→ 张开度与缩放行为完全不变', () => {
+    // 真实场景：电脑摄像头下用户手离得远，手在画面里只占很少像素。
+    // 所有度量都是「距离比值」→ 手整体缩小不改变任何比值。
+    const base = makeHandLM(OPEN);
+    const scaled = base.map((p) => ({
+      ...p, x: WX + (p.x - WX) * 0.35, y: WY + (p.y - WY) * 0.35
+    }));
+    const a = computeOpenness(base, 1).openness;
+    const b = computeOpenness(scaled, 1).openness;
+    expect(Math.abs(a - b)).toBeLessThan(1e-9);
+    // 控制器层面：远距离小手同样能在 4 帧确认后激活
+    const ctl = new HandZoomController();
+    let last: ReturnType<HandZoomController['update']> | null = null;
+    for (let i = 0; i < 4; i++) {
+      last = ctl.update({
+        hand: zoomHand(scaled), axisDragActive: false, dtSec: 1 / 60, timeSec: 10 + i / 60, videoAspect: 1
+      });
+    }
+    expect(last!.state).toBe('ACTIVE');
+    expect(last!.justActivated).toBe(true);
+  });
+
+  it('7c. 画幅不变性：同一物理姿势在 16:9（标定视频 568×320）与 4:3（电脑摄像头 640×480）下张开度一致', () => {
+    // 同一批像素坐标分别按两种画幅归一化 → 各自用真实宽高比修正 → 度量一致。
+    // 这是「手机视频标定 → 电脑摄像头运行」阈值可迁移的数学基础。
+    const W1 = 568, H1 = 320;
+    const W2 = 640, H2 = 480;
+    const pixel = makeHandLM(OPEN).map((p) => ({ x: p.x * W1, y: p.y * H1 }));
+    const lm16 = pixel.map((p) => lm(p.x / W1, p.y / H1));
+    const lm43 = pixel.map((p) => lm(p.x / W2, p.y / H2));
+    const a = computeOpenness(lm16, W1 / H1).openness;
+    const b = computeOpenness(lm43, W2 / H2).openness;
+    expect(a).toBeGreaterThan(0.9); // 全开姿势的量级健全性
+    expect(Math.abs(a - b)).toBeLessThan(1e-9);
+  });
+});
+
+// =====================================================================
+// V2.5 尺度 / 噪声 / 质量门控鲁棒性
+// =====================================================================
+
+/** 把整只手朝 (cx, cy) 缩放 s 倍（模拟手远离摄像头 / 距离变化）。 */
+function scaleLM(l: NormalizedLandmark[], s: number, cx = WX, cy = WY): NormalizedLandmark[] {
+  return l.map((p) => lm(cx + (p.x - cx) * s, cy + (p.y - cy) * s));
+}
+
+/** mulberry32 种子随机数（确定性，可复现）。 */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** 高斯噪声扰动 landmark（模拟低分辨率摄像头的关键点抖动）。 */
+function noisyLM(l: NormalizedLandmark[], sigma: number, rnd: () => number): NormalizedLandmark[] {
+  const g = () => {
+    const u = Math.max(rnd(), 1e-9);
+    const v = rnd();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  };
+  return l.map((p) => lm(p.x + g() * sigma, p.y + g() * sigma));
+}
+
+describe('V2.5 尺度 / 噪声 / 质量门控鲁棒性', () => {
+  const TEST_SCALES = [0.20, 0.35, 0.50, 0.75, 1.00];
+  const upd = (
+    ctl: HandZoomController,
+    lms: NormalizedLandmark[] | null,
+    i: number,
+    t0 = 10
+  ): ReturnType<HandZoomController['update']> =>
+    ctl.update({ hand: lms === null ? null : zoomHand(lms), axisDragActive: false, dtSec: 1 / 60, timeSec: t0 + i / 60, videoAspect: 1 });
+
+  it('20. 同一姿势在 5 档投影尺度下 openness 一致（≤0.08），激活决策一致', () => {
+    const baseOpen = computeOpenness(makeHandLM(OPEN), 1).openness;
+    const basePinch = computeOpenness(makeHandLM(PINCH_POSE), 1).openness;
+    for (const s of TEST_SCALES) {
+      const oOpen = computeOpenness(scaleLM(makeHandLM(OPEN), s), 1).openness;
+      const oPinch = computeOpenness(scaleLM(makeHandLM(PINCH_POSE), s), 1).openness;
+      expect(Math.abs(oOpen - baseOpen)).toBeLessThanOrEqual(0.08);
+      expect(Math.abs(oPinch - basePinch)).toBeLessThanOrEqual(0.08);
+      // 激活决策一致：全开激活、捏合永不激活
+      const ctlA = new HandZoomController();
+      let lastA: ReturnType<HandZoomController['update']> | null = null;
+      for (let i = 0; i < 4; i++) lastA = upd(ctlA, scaleLM(makeHandLM(OPEN), s), i);
+      expect(lastA!.state).toBe('ACTIVE');
+      const ctlB = new HandZoomController();
+      for (let i = 0; i < 10; i++) upd(ctlB, scaleLM(makeHandLM(PINCH_POSE), s), i, 20);
+      expect(ctlB.state).toBe('INACTIVE');
+    }
+  });
+
+  it('21. 低分辨率噪声（σ=0.002 / 0.005）不改变缩放方向；捏合姿势 0 误激活', () => {
+    for (const sigma of [0.002, 0.005]) {
+      // 张开手：快速激活且平滑后保持在全开区间（噪声不拖偏决策）
+      const rnd = mulberry32(42);
+      const ctl = new HandZoomController();
+      let activatedAt = -1;
+      for (let i = 0; i < 60; i++) {
+        const res = upd(ctl, noisyLM(makeHandLM(OPEN), sigma, rnd), i);
+        if (res.state === 'ACTIVE' && activatedAt < 0) activatedAt = i;
+      }
+      expect(activatedAt).toBeGreaterThanOrEqual(0);
+      expect(activatedAt).toBeLessThan(8);
+      expect(ctl.openness).toBeGreaterThan(0.8);
+      // 捏合姿势：噪声下永不激活（误激活 = 0）
+      const rnd2 = mulberry32(7);
+      const ctl2 = new HandZoomController();
+      for (let i = 0; i < 60; i++) upd(ctl2, noisyLM(makeHandLM(PINCH_POSE), sigma, rnd2), i, 30);
+      expect(ctl2.state).toBe('INACTIVE');
+    }
+  });
+
+  it('22. 非有限坐标 → 本帧几何无效：不激活 / 激活中立即安全停止', () => {
+    const bad = makeHandLM(OPEN);
+    bad[8] = { ...bad[8], x: NaN };
+    expect(computeOpenness(bad, 1).valid).toBe(false);
+    const ctl = new HandZoomController();
+    for (let i = 0; i < 4; i++) upd(ctl, makeHandLM(OPEN), i);
+    expect(ctl.state).toBe('ACTIVE');
+    const res = upd(ctl, bad, 4);
+    expect(res.justDeactivated).toBe(true);
+    expect(res.reason).toBe('unstable');
+    expect(res.zoomFactor).toBe(1);
+    expect(ctl.state).toBe('INACTIVE');
+  });
+
+  it('23. 极小投影手（掌宽 < 1.5% 画面宽）→ 质量门控拒绝，不激活', () => {
+    const tiny = scaleLM(makeHandLM(OPEN), 0.05);
+    const r = computeOpenness(tiny, 1);
+    expect(r.valid).toBe(false);
+    expect(r.palmScale).toBeLessThan(MIN_PALM_SCALE);
+    const ctl = new HandZoomController();
+    for (let i = 0; i < 10; i++) upd(ctl, tiny, i, 40);
+    expect(ctl.state).toBe('INACTIVE');
+  });
+
+  it('24. 掌心单帧跳变（身份切换特征）→ 立即停止、不产生缩放、滤波重置', () => {
+    const ctl = new HandZoomController();
+    for (let i = 0; i < 4; i++) upd(ctl, makeHandLM(OPEN), i, 50);
+    expect(ctl.state).toBe('ACTIVE');
+    // 下一帧同一姿势但掌心瞬移 0.5（> MAX_PALM_JUMP 0.35）
+    const jumped = makeHandLM(OPEN).map((p) => lm(p.x + 0.5, p.y));
+    const res = upd(ctl, jumped, 4, 50);
+    expect(res.justDeactivated).toBe(true);
+    expect(res.reason).toBe('unstable');
+    expect(res.zoomFactor).toBe(1);
+    expect(ctl.state).toBe('INACTIVE');
+    // 重获：滤波已重置 → 需重新确认（无跳变）
+    const regain = upd(ctl, makeHandLM(OPEN), 5, 50);
+    expect(regain.state).toBe('PENDING');
+    expect(regain.zoomFactor).toBe(1);
+    // 滤波从新帧起算（重基）：filtered == 当前帧原始值，不与历史混合
+    const snap = ctl.debugSnapshot();
+    expect(snap.rejected).toBe(null);
+    expect(Math.abs(snap.filteredOpenness - snap.rawOpenness)).toBeLessThan(1e-9);
   });
 });
 

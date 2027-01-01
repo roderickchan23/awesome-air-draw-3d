@@ -781,6 +781,12 @@ export class V2Controller {
       inferenceVideo: (() => {
         const v = this.overlay?.videoElement ?? this.host.getVideo();
         return { readyState: v.readyState, videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+      })(),
+      zoom: (() => {
+        const z = this.handZoom.debugSnapshot();
+        const v = this.overlay?.videoElement ?? this.host.getVideo();
+        const aspect = v.videoWidth > 0 && v.videoHeight > 0 ? v.videoWidth / v.videoHeight : 4 / 3;
+        return { ...z, videoAspect: aspect };
       })()
     };
   }
@@ -950,7 +956,7 @@ export class V2Controller {
   }
 
   /** 同步生成实时预览 Mesh 与导出模型（笔画完成时调用）。 */
-  private addStrokeFromPoints(points: readonly THREE.Vector3[], closed: boolean): StrokeRecord | null {
+  private addStrokeFromPoints(points: readonly THREE.Vector3[], closed: boolean, frameMatrix?: THREE.Matrix4): StrokeRecord | null {
     if (points.length < 2) return null;
     const smoothed = smoothSpatialStroke(points, {
       level: this.spatialSettings.smoothingLevel,
@@ -964,11 +970,15 @@ export class V2Controller {
       color: '#4a90d9',
       smoothingLevel: 0,
       closed,
-      transform: {
-        position: new THREE.Vector3(),
-        quaternion: new THREE.Quaternion(),
-        scale: new THREE.Vector3(1, 1, 1)
-      },
+      // V2.4.5：points 为坐标系局部空间采样 → transform = 提交时刻的坐标系姿态。
+      // 渲染几何 = M_commit · P_local（笔尖在手指位置、旋转产生的弧线已含在局部点中）。
+      transform: (() => {
+        const position = new THREE.Vector3();
+        const quaternion = new THREE.Quaternion();
+        const scale = new THREE.Vector3(1, 1, 1);
+        if (frameMatrix) frameMatrix.decompose(position, quaternion, scale);
+        return { position, quaternion, scale };
+      })(),
       visible: true,
       locked: false,
       groupId: null,
@@ -1686,7 +1696,13 @@ export class V2Controller {
               : null,
             axisDragActive: this.axisGrab.dragState !== 'IDLE',
             dtSec,
-            timeSec: now / 1000
+            timeSec: now / 1000,
+            // V2.4.5 画幅修正：张开度按真实视频宽高比还原各向同性几何，
+            // 标定（16:9 视频采样）在 4:3 / 16:9 摄像头下同样成立。
+            videoAspect:
+              inferenceVideo.videoWidth > 0 && inferenceVideo.videoHeight > 0
+                ? inferenceVideo.videoWidth / inferenceVideo.videoHeight
+                : undefined
           });
           if (zoomResult.zoomFactor !== 1) overlay.zoomByFactor(zoomResult.zoomFactor);
           overlay.setZoomIndicator(zoomResult.state === 'ACTIVE', overlay.cameraZoomPercent);
@@ -1714,12 +1730,12 @@ export class V2Controller {
 
         if (this.activeTool === 'draw') {
           if (this.drawConstraint === 'free') {
-            // 自由 3D 笔画（V2.4.1 活动笔画刚体坐标变换）：
+            // 自由 3D 笔画（V2.4.5 坐标系局部空间记录）：
             //  1) 上一步 updateAxisGrab 已更新当前坐标系 → 先读取 M_current；
-            //  2) 右手屏幕笔尖 + 深度 → 全局基础世界点 P_hand（相机射线 ∩ 全局深度平面）；
-            //  3) 笔画开始时捕获 M_start；每帧计算 D_axis = M_current · inverse(M_start)；
-            //  4) P_draw = D_axis · P_hand → 作为采样点与虚拟绘制光标（不强迫回到相机射线）。
-            //  → 右手动 / 左手绕 X、Y、Z 任一轴转动 / 两者同时动 都会产生完整的 3D 轨迹。
+            //  2) 右手屏幕笔尖 + 深度 → 指尖世界点 P_hand（相机射线 ∩ 全局深度平面）；
+            //  3) 采样点 = M_current⁻¹ · P_hand（局部空间）；渲染 = M_current · 局部点；
+            //  → 当前笔尖恒等于手指位置（M·M⁻¹·P = P，满足「画笔末端在我右手」），
+            //    已画部分随坐标系旋转，提交后的笔画是由旋转产生的真实 3D 弧线。
             const tipNorm = right.detected ? pinchTip(right.landmarks) : null;
             const tipScreen = tipNorm && overlay ? overlay.landmarkToScreen(tipNorm.x, tipNorm.y) : null;
             const frame = this.spatialController.frame;
@@ -1736,10 +1752,11 @@ export class V2Controller {
               // 坐标系带动笔尖，采样的世界跳变上限放宽到 120mm 避免快速转动误判断笔
               maxJumpMm: 120
             });
-            // 物理指尖标记（2D 屏幕白点）与虚拟绘制光标（3D 世界点 P_draw）分离显示
+            // 物理指尖标记（2D 屏幕白点）与 3D 笔尖光标（= 指尖世界点，V2.4.5 起两者重合）
             overlay?.setBrushTip(drawStatus.tipScreen);
             overlay?.setCursor(drawStatus.tipWorld);
-            overlay?.setPreviewLine(this.spatialDrawing.strokes.current?.points ?? null);
+            // V2.4.5：预览线渲染「局部采样 × 当前坐标系」——旋转时已画部分跟随转动，笔尖钉在手指
+            overlay?.setPreviewLine(this.spatialDrawing.previewPointsWorld());
             overlay?.setCursorState(drawStatus.drawing ? 'drawing' : 'idle');
             if (drawStatus.strokeFinished) {
               this.finalizeSpatialStroke(drawStatus.strokeFinished);
@@ -2003,7 +2020,7 @@ export class V2Controller {
   }
 
   private finalizeSpatialStroke(stroke: { points: THREE.Vector3[]; closed: boolean; radius: number }): void {
-    const rec = this.addStrokeFromPoints(stroke.points, stroke.closed);
+    const rec = this.addStrokeFromPoints(stroke.points, stroke.closed, this.currentAxisMatrix);
     if (!rec) {
       this.notify('空间笔迹过短', 'warning', '笔画至少需要 2 个有效点。');
       return;

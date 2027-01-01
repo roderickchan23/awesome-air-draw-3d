@@ -48,11 +48,9 @@ export interface SpatialDrawingUpdateOptions {
    */
   unprojectOnFramePlane?: (screen: { x: number; y: number }, depthLocalMm: number) => THREE.Vector3 | null;
   /**
-   * V2.4.1：当前坐标系的刚体变换矩阵 M_current（含旋转与平移，世界空间）。
-   * 提供时启用「活动笔画刚体坐标变换」：
-   *   D_axis(t) = M_current · inverse(M_start)
-   *   P_draw(t) = D_axis(t) · P_hand(t)
-   * M_start 在笔画开始那一帧捕获一次，不逐帧重捕，也不重复变换已采样点。
+   * V2.4.5：当前坐标系矩阵（每帧传入）。提供后采样点存入其局部空间
+   * （P_local = M⁻¹·P_hand），渲染/提交时经该矩阵变换回世界 →
+   * 笔尖钉在手指位置，已画部分随坐标系旋转（提交后的笔画为旋转产生的 3D 弧线）。
    */
   axisMatrix?: THREE.Matrix4;
   /** 原始视频像素宽高（用于从归一化图像 landmark 测量掌宽，非 CSS 画布尺寸）。 */
@@ -86,15 +84,10 @@ export class SpatialDrawingManager {
   private tipWorld: THREE.Vector3 | null = null;
   private tipScreen: { x: number; y: number } | null = null;
   private depthMm: number | null = null;
-  /** 当前笔画开始时的坐标系矩阵 M_start（只捕获一次）。 */
-  private strokeStartMatrix: THREE.Matrix4 | null = null;
   /** 上一帧坐标系矩阵，用于检测归中/重置造成的突变。 */
   private lastAxisMatrix: THREE.Matrix4 | null = null;
-
-  /** 当前活动笔画的坐标系起始矩阵（调试 / 测试用）。 */
-  get activeStrokeStartMatrix(): THREE.Matrix4 | null {
-    return this.strokeStartMatrix ? this.strokeStartMatrix.clone() : null;
-  }
+  /** 当前帧坐标系矩阵（V2.4.5 局部空间记录的渲染参考；未传 axisMatrix 时保持单位阵）。 */
+  readonly activeFrameMatrix: THREE.Matrix4 = new THREE.Matrix4();
 
   configure(
     config: Partial<SpatialWorkspaceConfig>,
@@ -117,7 +110,6 @@ export class SpatialDrawingManager {
     this.tipScreen = null;
     this.depthMm = null;
     this.outOfBounds = false;
-    this.strokeStartMatrix = null;
     this.lastAxisMatrix = null;
     this.depthEstimator.resetFilter();
   }
@@ -125,7 +117,6 @@ export class SpatialDrawingManager {
   finishStroke(): SpatialStroke | null {
     this.drawing = false;
     this.lastWorld = null;
-    this.strokeStartMatrix = null;
     this.filter.reset();
     this.screenFilter.reset();
     this.depthFilter.reset();
@@ -166,7 +157,6 @@ export class SpatialDrawingManager {
       this.filter.reset();
       this.screenFilter.reset();
       this.depthFilter.reset();
-      this.strokeStartMatrix = null;
     }
 
     const tSec = nowMs / 1000;
@@ -221,38 +211,37 @@ export class SpatialDrawingManager {
       this.outOfBounds = mapped.outOfBounds;
     }
 
-    // ---- V2.4.1 活动笔画刚体坐标变换 ----
-    // D_axis(t) = M_current · inverse(M_start)，P_draw(t) = D_axis(t) · P_hand(t)
-    // M_start 只在笔画开始（或分段重启）时捕获一次；每帧由当前手点与当前轴矩阵重新计算，
-    // 绝不重复变换已采样点。
+    // ---- V2.4.5 坐标系局部空间记录 ----
+    // P_hand = 相机射线 ∩ 全局深度平面（指尖世界点）。采样点存入坐标系局部空间：
+    //   P_local = M_current⁻¹ · P_hand
+    // 渲染 / 提交时经当前坐标系变换回世界 → 当前笔尖恒等于手指位置（M·M⁻¹·P = P，
+    // 满足「画笔末端应在我右手位置」），已画部分随坐标系转动（旋转画板上的固定画笔），
+    // 提交后的笔画是由旋转产生的真实 3D 弧线（Mode B 几何保留）。绝不重复变换已采样点。
     const axisMatrix = options.axisMatrix;
+    const handWorld = world.clone(); // 指尖世界点（视觉笔尖）
     if (axisMatrix && this.drawing && right.pinch.pinching && this.lastAxisMatrix) {
       const rel = axisMatrix.clone().multiply(this.lastAxisMatrix.clone().invert());
       const relQ = new THREE.Quaternion().setFromRotationMatrix(rel);
       const angleDeg = THREE.MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(relQ.w))));
       if (angleDeg > (options.maxAxisStepDeg ?? 40)) {
-        // 坐标系归中/重置造成的不连续：分段转场（结束当前段，下一段以新姿态为 M_start）
+        // 坐标系归中/重置造成的不连续：分段转场（结束当前段，恢复后以新姿态继续）
         finished = this.finishStroke();
         this.filter.reset();
         this.screenFilter.reset();
         this.depthFilter.reset();
-        this.strokeStartMatrix = null;
         this.drawing = false;
       }
     }
-    if (axisMatrix && right.pinch.pinching && (starting || !this.strokeStartMatrix)) {
-      this.strokeStartMatrix = axisMatrix.clone(); // 仅笔画开始 / 分段重启时捕获
-    }
     if (axisMatrix) {
-      if (this.strokeStartMatrix && right.pinch.pinching && !intersectionInvalid) {
-        const deltaAxis = axisMatrix.clone().multiply(this.strokeStartMatrix.clone().invert());
-        world = world.clone().applyMatrix4(deltaAxis);
+      this.activeFrameMatrix.copy(axisMatrix);
+      if (!intersectionInvalid) {
+        world = world.clone().applyMatrix4(axisMatrix.clone().invert()); // P_local
       }
       this.lastAxisMatrix = axisMatrix.clone();
     }
 
     this.depthMm = depthMm;
-    this.tipWorld = intersectionInvalid ? null : world; // 虚拟绘制光标 = P_draw
+    this.tipWorld = intersectionInvalid ? null : handWorld; // 视觉笔尖 = 手指（钉在指尖）
 
     if (right.pinch.pinching) {
       this.drawing = true;
@@ -301,6 +290,17 @@ export class SpatialDrawingManager {
       strokeFinished: finished,
       intersectionInvalid
     };
+  }
+
+  /**
+   * V2.4.5：活动笔画的「渲染用世界点」= 局部采样点 × 当前坐标系矩阵。
+   * 无活动笔画返回 null（预览线隐藏）。坐标系转动时预览随帧重建，
+   * 已画部分跟随旋转而当前笔尖始终投影在手指位置。
+   */
+  previewPointsWorld(): THREE.Vector3[] | null {
+    const cur = this.strokes.current;
+    if (!cur || cur.points.length === 0) return null;
+    return cur.points.map((p) => p.clone().applyMatrix4(this.activeFrameMatrix));
   }
 }
 

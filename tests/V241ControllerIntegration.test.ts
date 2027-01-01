@@ -253,15 +253,15 @@ function expectedDrawingPoint(
   controller: V2Controller,
   tipScreen: { x: number; y: number }
 ): THREE.Vector3 {
-  const M_start = controller.spatialDrawing.activeStrokeStartMatrix;
+  // V2.4.5 坐标系局部空间：采样点 = M_current⁻¹ · P_hand
+  // （M_current 与 V2Controller.currentAxisMatrix 同源：compose(frame.origin, frame.quaternion)）
   const M_current = new THREE.Matrix4().compose(
     controller.spatialController.frame.origin,
     controller.spatialController.frame.quaternion,
     new THREE.Vector3(1, 1, 1)
   );
   const hand = independentHandPoint(tipScreen, 120 - WS_DEPTH / 2); // 未标定 → depth=120mm → z=+20
-  const delta = M_start ? M_current.clone().multiply(M_start.clone().invert()) : new THREE.Matrix4();
-  return hand.applyMatrix4(delta);
+  return hand.applyMatrix4(M_current.clone().invert());
 }
 
 describe('V2.4.1 真实 V2Controller.tick() 集成测试', () => {
@@ -338,7 +338,10 @@ describe('V2.4.1 真实 V2Controller.tick() 集成测试', () => {
       }
     }
     const pts = rig.controller.spatialDrawing.strokes.current?.points ?? [];
-    expect(pts.length).toBeGreaterThan(10);
+    // V2.4.5 局部空间：1.2mm 最小点距作用于「笔相对画板」的局部位移。
+    // 本轨迹中右手移动方向与坐标系旋转方向一致 → 局部位移部分抵消 → 采样数
+    // 比旧世界空间模型（>10）略少是正确行为（笔没在画板上移动就不需要新点）。
+    expect(pts.length).toBeGreaterThan(7);
     expect(maxErr).toBeLessThan(1e-6);
   });
 

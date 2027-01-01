@@ -12,12 +12,13 @@ import { measurePalmWidthPixels } from '../src/spatial/PalmOrientation';
 import { SpatialStrokeDocument, type StrokeRecord } from '../src/spatial/SpatialStrokeDocument';
 
 /**
- * V2.4.1 回归测试：活动笔画刚体坐标变换 + 归一化图像掌宽深度估算。
+ * V2.4.1 回归测试（V2.4.5 局部空间语义更新）：活动笔画刚体坐标变换 + 归一化图像掌宽深度估算。
  *
- * 核心模型：
- *   D_axis(t) = M_current · inverse(M_start)
- *   P_draw(t) = D_axis(t) · P_hand(t)
- * M_start 仅在笔画开始时捕获一次；不对已采样点重复变换。
+ * 核心模型（V2.4.5 坐标系局部空间记录）：
+ *   P_local(t) = M_current(t)⁻¹ · P_hand(t)   （采样点存入坐标系局部空间）
+ *   P_world(t) = M_current(t) · P_local(t)    （渲染 / 提交时变换回世界）
+ * → 当前笔尖恒等于手指位置（M·M⁻¹·P = P，「画笔末端应在我右手位置」）；
+ *   已画部分随坐标系转动；提交后的笔画是旋转产生的真实 3D 弧线。
  */
 
 const VW = 800;
@@ -249,10 +250,10 @@ function makeDrawSession(): DrawSession {
   return s;
 }
 
-describe('V2.4.1 活动笔画刚体变换：三种模式', () => {
+describe('V2.4.1/V2.4.5 活动笔画坐标变换：三种模式', () => {
   const tip = { x: 620, y: 210 }; // 偏离所有旋转轴
 
-  it('TEST 1 — 仅右手移动（M_current = M_start → D_axis = I → P_draw = P_hand）', () => {
+  it('TEST 1 — 仅右手移动（M = I → P_local = P_hand → P_draw = P_hand）', () => {
     const s = makeDrawSession();
     const I = new THREE.Matrix4();
     for (let i = 0; i < 25; i++) {
@@ -272,31 +273,43 @@ describe('V2.4.1 活动笔画刚体变换：三种模式', () => {
     it(`TEST ${axis === 'x' ? 2 : axis === 'y' ? 3 : 4} — 仅坐标系绕 ${axis.toUpperCase()} 轴旋转 90°（右手静止）`, () => {
       const s = makeDrawSession();
       const I = new THREE.Matrix4();
-      s.step(tip, true, I, true); // 落笔，M_start = I
+      s.step(tip, true, I, true); // 落笔
       const handExpected = independentHandPoint(tip, 20);
       for (let i = 1; i <= 10; i++) {
         const M = matrixOf(axis, i * 9); // 每帧 9° < 40°，不会触发分段
         const r = s.step(tip, true, M);
-        const expected = handExpected.clone().applyMatrix4(M);
-        expect(r.drawn.distanceTo(expected)).toBeLessThan(1e-6);
+        // V2.4.5 局部空间：视觉笔尖恒等于手指世界位置（不随坐标系旋转）
+        expect(r.drawn.distanceTo(handExpected)).toBeLessThan(1e-6);
         expect(r.hand.distanceTo(handExpected)).toBeLessThan(1e-9); // P_hand 不变
       }
+      // 采样点为局部坐标：末点 P_local = M_end⁻¹ · P_hand
       const pts = s.mgr.strokes.current?.points ?? [];
-      const finalExpected = handExpected.clone().applyMatrix4(matrixOf(axis, 90));
+      const MEnd = matrixOf(axis, 90);
+      const expectedLocalEnd = handExpected.clone().applyMatrix4(MEnd.clone().invert());
       expect(pts.length).toBeGreaterThan(5);
+      // 手静止 + 坐标系匀速旋转 → 局部空间中画笔扫出等长弧线（Mode B 几何保留）
       expect(pathLength(pts)).toBeGreaterThan(10);
-      expect(pts[pts.length - 1].distanceTo(finalExpected)).toBeLessThan(1e-6);
+      expect(pts[pts.length - 1].distanceTo(expectedLocalEnd)).toBeLessThan(1e-6);
       expect(finite(pts)).toBe(true);
+      // 松开提交（V2Controller 语义）：世界笔画 = M_end × 局部点
+      // → 末端回到手指位置（M·M⁻¹·P = P），起点被旋转带走 → 真实 3D 弧线
+      const rel = s.step(tip, false, MEnd);
+      const seg = rel.finished!.points;
+      const worldEnd = seg[seg.length - 1].clone().applyMatrix4(MEnd);
+      const worldStart = seg[0].clone().applyMatrix4(MEnd);
+      expect(worldEnd.distanceTo(handExpected)).toBeLessThan(1e-6);
+      expect(worldStart.distanceTo(handExpected.clone().applyMatrix4(MEnd))).toBeLessThan(1e-6);
+      expect(pathLength(seg)).toBeGreaterThan(10);
     });
   }
 
-  it('TEST 5 — 双手同时移动：输出与独立组合变换一致', () => {
+  it('TEST 5 — 双手同时移动：笔尖钉在手指（独立于坐标系变换）', () => {
     const s = makeDrawSession();
     for (let i = 0; i < 20; i++) {
       const p = { x: tip.x + i * 2, y: tip.y + i * 1.2 };
       const M = matrixOf('y', i * 3).multiply(matrixOf('x', i * 2));
       const r = s.step(p, true, M, i === 0);
-      const expected = independentHandPoint(r.tipScreen!, 20).applyMatrix4(M);
+      const expected = independentHandPoint(r.tipScreen!, 20);
       expect(r.drawn.distanceTo(expected)).toBeLessThan(1e-6);
     }
     const pts = s.mgr.strokes.current?.points ?? [];
@@ -327,18 +340,18 @@ describe('V2.4.1 活动笔画刚体变换：三种模式', () => {
     expect(finite(pts)).toBe(true);
   });
 
-  it('M_start 只捕获一次；坐标系归中触发分段转场（不产生突变线段）', () => {
+  it('activeFrameMatrix 逐帧跟随当前坐标系；坐标系归中触发分段转场（不产生突变线段）', () => {
     const s = makeDrawSession();
     const I = new THREE.Matrix4();
     s.step(tip, true, I, true);
-    expect(s.mgr.activeStrokeStartMatrix?.equals(I)).toBe(true);
+    expect(s.mgr.activeFrameMatrix.equals(I)).toBe(true);
     for (let i = 1; i <= 5; i++) s.step(tip, true, matrixOf('z', i * 10));
-    // 中途 M_start 仍为 I（没有逐帧重捕）
-    expect(s.mgr.activeStrokeStartMatrix?.equals(I)).toBe(true);
+    // V2.4.5 局部空间：activeFrameMatrix 逐帧跟踪当前姿态（无一次性 M_start）
+    expect(s.mgr.activeFrameMatrix.equals(matrixOf('z', 50))).toBe(true);
     // 坐标系归中：从 50° 瞬间回到 0° → 超过 40° 阈值 → 分段转场
     const r = s.step(tip, true, I);
     expect(r.finished !== null).toBe(true);
-    expect(s.mgr.activeStrokeStartMatrix?.equals(I)).toBe(true);
+    expect(s.mgr.activeFrameMatrix.equals(I)).toBe(true);
     const seg1 = r.finished!.points;
     const seg2 = s.mgr.strokes.current!.points;
     expect(finite(seg1) && finite(seg2)).toBe(true);
