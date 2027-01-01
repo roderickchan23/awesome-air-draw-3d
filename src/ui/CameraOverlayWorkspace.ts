@@ -323,6 +323,41 @@ export class CameraOverlayWorkspace {
     return viewH * this.aspect();
   }
 
+  /**
+   * V2.5.1：基准相机距离（100% 缩放）下 z=0 平面的可见世界宽度。
+   * 工作区边界盒 X 尺寸必须用该值（缩放无关）——相机 dolly 只是视口变化，
+   * 绝不能反馈到坐标系几何：此前边界盒用 visibleWidthAtZ0()（当前相机 z），
+   * 缩放改变相机距离 → 边界盒 X 单独伸缩、Y/Z 不变 → 非均匀变形。
+   */
+  referenceVisibleWidthAtZ0(): number {
+    const viewH = 2 * this.baseCameraDistance * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    return viewH * this.aspect();
+  }
+
+  // ------------------------------------------------------------------
+  // V2.5.1 诊断（?debugHands=1）：坐标系几何与相机只读快照
+  // ------------------------------------------------------------------
+
+  /** 工作区边界盒世界尺寸 [x,y,z]（无盒时 null）。 */
+  workspaceBoxDimensions(): [number, number, number] | null {
+    if (!this.workspaceBox) return null;
+    const s = this.workspaceBox.box.getSize(new THREE.Vector3());
+    return [s.x, s.y, s.z];
+  }
+
+  /** 坐标系 gizmo 的局部缩放 [x,y,z]（正常恒为 1,1,1）与边界盒 quaternion。 */
+  coordinateFrameDebug(): {
+    gizmoScale: [number, number, number];
+    boxQuaternion: [number, number, number, number] | null;
+  } {
+    const gs = this.frameGizmo ? this.frameGizmo.scale : null;
+    const bq = this.workspaceBox ? this.workspaceBox.quaternion : null;
+    return {
+      gizmoScale: gs ? [gs.x, gs.y, gs.z] : [1, 1, 1],
+      boxQuaternion: bq ? [bq.x, bq.y, bq.z, bq.w] : null
+    };
+  }
+
   // ------------------------------------------------------------------
   // V2.4.5 五指缩放：相机 dolly（视口操作，不改世界坐标 / 笔画 / 导出）
   // ------------------------------------------------------------------

@@ -110,6 +110,8 @@ export class V2Controller {
   /** 已登记过的模型 id（用于识别新出现 / 已删除的模型）。 */
   private readonly knownModelIds = new Set<string>();
   private readonly axisGrab = new AxisGrabController();
+  /** V2.6：本帧捏合点是否压在坐标轴上（hover 或已抓住）——缩放手势的轴优先闸门。 */
+  private lastAxisHover = false;
   /** 一次抓轴拖动期间累计的世界空间旋转（松手时一次性烘焙进笔画文档）。 */
   private readonly frameDragDelta = new THREE.Quaternion();
   /** 自由 3D 绘图使用的“屏幕对齐”恒等坐标系（世界 = 相机平面坐标，保证笔画对齐指尖）。 */
@@ -391,8 +393,10 @@ export class V2Controller {
           workspaceDepthMm: this.spatialSettings.workspaceDepthMm
         });
     this.lastWorkspaceBoxKey = '';
+    // V2.5.1：工作区边界盒用「基准距离下的参考宽度」（缩放无关）——相机 dolly 只改视口，
+    // 绝不能让缩放反馈到坐标系几何（此前用当前可见宽度 → 缩放时盒子 X 单独伸缩变形）。
     this.overlay.setWorkspaceBounds(new THREE.Vector3(
-      this.overlay.visibleWidthAtZ0(),
+      this.overlayReferenceWidth(this.overlay),
       this.spatialSettings.workspaceHeightMm,
       this.spatialSettings.workspaceDepthMm
     ));
@@ -786,9 +790,30 @@ export class V2Controller {
         const z = this.handZoom.debugSnapshot();
         const v = this.overlay?.videoElement ?? this.host.getVideo();
         const aspect = v.videoWidth > 0 && v.videoHeight > 0 ? v.videoWidth / v.videoHeight : 4 / 3;
-        return { ...z, videoAspect: aspect };
+        const ov = this.overlay as Partial<CameraOverlayWorkspace> | null;
+        const box = ov && typeof ov.workspaceBoxDimensions === 'function' ? ov.workspaceBoxDimensions() : null;
+        const frameDbg = ov && typeof ov.coordinateFrameDebug === 'function' ? ov.coordinateFrameDebug() : null;
+        const camDist = ov && typeof ov.cameraDistance === 'number' ? ov.cameraDistance : null;
+        const camPct = ov && typeof ov.cameraZoomPercent === 'number' ? ov.cameraZoomPercent : null;
+        return {
+          ...z,
+          videoAspect: aspect,
+          cameraDistance: camDist,
+          cameraZoomPercent: camPct,
+          boxDimensions: box,
+          gizmoScale: frameDbg?.gizmoScale ?? null,
+          boxQuaternion: frameDbg?.boxQuaternion ?? null
+        };
       })()
     };
+  }
+
+  /** V2.5.1：工作区参考宽度（基准相机距离，缩放无关）；替身未实现时回退旧接口。 */
+  private overlayReferenceWidth(overlay: CameraOverlayWorkspace): number {
+    const ov = overlay as Partial<CameraOverlayWorkspace>;
+    return typeof ov.referenceVisibleWidthAtZ0 === 'function'
+      ? overlay.referenceVisibleWidthAtZ0()
+      : overlay.visibleWidthAtZ0();
   }
 
   /** V2.4.3：刷新诊断面板（150ms 节流）；仅在签名变化时输出 console，避免刷屏。 */
@@ -1189,30 +1214,37 @@ export class V2Controller {
       // V2.4.3：背景淡化 0~80% → 遮罩不透明度 0~0.8（纯视觉层，不影响推理输入）。
       this.overlay?.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
     }
-    if (key === 'handZoomStep' || key === 'handZoomOpenThreshold' || key === 'handZoomClosedThreshold' ||
-        key === 'handZoomStableMs' || key === 'handZoomCooldownMs' || key === 'handZoomAnimMs') {
-      // V2.5：手势式增量缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
+    if (key === 'handZoomStep' || key === 'handZoomPinchedThreshold' || key === 'handZoomSpreadThreshold' ||
+        key === 'handZoomSlowPhaseMs' || key === 'handZoomCooldownMs' || key === 'handZoomAnimMs') {
+      // V2.6：捏合缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
       const s = this.spatialSettings;
       const step = Number.isFinite(s.handZoomStep) ? Math.min(0.5, Math.max(0.05, s.handZoomStep)) : 0.20;
       s.handZoomStep = step;
-      const openThr = Number.isFinite(s.handZoomOpenThreshold) ? Math.min(0.98, Math.max(0.5, s.handZoomOpenThreshold)) : 0.85;
-      s.handZoomOpenThreshold = openThr;
-      const closedThr = Number.isFinite(s.handZoomClosedThreshold) ? Math.min(0.6, Math.max(0.05, s.handZoomClosedThreshold)) : 0.78;
-      s.handZoomClosedThreshold = Math.min(closedThr, openThr - 0.05);
-      s.handZoomClosedThreshold = Math.max(0.05, s.handZoomClosedThreshold);
-      const stableMs = Number.isFinite(s.handZoomStableMs) ? Math.min(1000, Math.max(50, s.handZoomStableMs)) : 180;
-      s.handZoomStableMs = stableMs;
-      const cooldownMs = Number.isFinite(s.handZoomCooldownMs) ? Math.min(2000, Math.max(100, s.handZoomCooldownMs)) : 350;
-      s.handZoomCooldownMs = Math.max(cooldownMs, stableMs);
-      s.handZoomCooldownMs = Math.min(s.handZoomCooldownMs, 2000);
-      const animMs = Number.isFinite(s.handZoomAnimMs) ? Math.min(1000, Math.max(80, s.handZoomAnimMs)) : 250;
+      const pinched = Number.isFinite(s.handZoomPinchedThreshold)
+        ? Math.min(0.5, Math.max(0.1, s.handZoomPinchedThreshold)) : 0.28;
+      s.handZoomPinchedThreshold = pinched;
+      const spread = Number.isFinite(s.handZoomSpreadThreshold)
+        ? Math.min(1.5, Math.max(pinched + 0.3, s.handZoomSpreadThreshold)) : 0.80;
+      s.handZoomSpreadThreshold = spread;
+      const pinchedExit = pinched + 0.12;
+      const spreadExit = Math.max(pinched + 0.15, spread - 0.15);
+      const slowMs = Number.isFinite(s.handZoomSlowPhaseMs)
+        ? Math.min(800, Math.max(80, s.handZoomSlowPhaseMs)) : 200;
+      s.handZoomSlowPhaseMs = slowMs;
+      const cooldownMs = Number.isFinite(s.handZoomCooldownMs)
+        ? Math.min(2000, Math.max(100, s.handZoomCooldownMs)) : 350;
+      s.handZoomCooldownMs = cooldownMs;
+      const animMs = Number.isFinite(s.handZoomAnimMs)
+        ? Math.min(1000, Math.max(80, s.handZoomAnimMs)) : 250;
       s.handZoomAnimMs = animMs;
       this.handZoom.configure({
         step,
-        openThreshold: openThr,
-        closedThreshold: s.handZoomClosedThreshold,
-        stablePoseSec: stableMs / 1000,
-        cooldownSec: s.handZoomCooldownMs / 1000,
+        pinchedEnter: pinched,
+        pinchedExit,
+        spreadEnter: spread,
+        spreadExit,
+        slowPhaseSec: slowMs / 1000,
+        cooldownSec: cooldownMs / 1000,
         animationSec: animMs / 1000
       });
     }
@@ -1529,6 +1561,7 @@ export class V2Controller {
   private updateAxisGrab(left: BimanualState['left'], overlay: CameraOverlayWorkspace | null, nowMs: number): SpatialControllerStatus {
     const frame = this.spatialController.frame;
     const baseStatus: SpatialControllerStatus = { ...frame.status, detected: left.detected, controlActive: false };
+    this.lastAxisHover = false;
     if (!overlay) return baseStatus;
     const origin = overlay.worldToScreen(new THREE.Vector3(0, 0, 0));
     if (!origin) return baseStatus;
@@ -1566,6 +1599,8 @@ export class V2Controller {
     });
     if (res.delta) this.applyFrameRotationDelta(res.delta);
     if (res.justReleased) this.commitFrameRotation();
+    // V2.6：捏合点是否压在轴上（hover 或已抓住）——捏合缩放遇到轴交互时让位（轴优先）。
+    this.lastAxisHover = res.grabbedAxis !== null || res.hoverAxis !== null;
     overlay.setAxisHighlight(res.grabbedAxis ?? res.hoverAxis, res.grabbedAxis !== null);
     return {
       ...this.spatialController.frame.status,
@@ -1690,9 +1725,9 @@ export class V2Controller {
           overlay.setCoordinateFrame(this.spatialController.frame.quaternion);
           // 2D 叠加层：骨架 + 双手捏合点光标（这是唯一把左右手状态喂给叠加层的地方）
           overlay.setHandStates(active ? state.left : null, active ? state.right : null);
-          // 工作区边界盒与 z=0 可见区域一致（宽度随窗口宽高比自适应），
-          // 这样屏幕任意位置反投影出的笔画都落在盒子内。
-          const visW = overlay.visibleWidthAtZ0();
+          // 工作区边界盒与 z=0 参考可见区域一致（宽度随窗口宽高比自适应，V2.5.1 起
+          // 与相机缩放无关），这样屏幕任意位置反投影出的笔画都落在盒子内。
+          const visW = this.overlayReferenceWidth(overlay);
           const boxKey = `${visW.toFixed(1)}:${this.spatialSettings.workspaceHeightMm}:${this.spatialSettings.workspaceDepthMm}:${overlay.viewportW().toFixed(0)}x${overlay.viewportH().toFixed(0)}`;
           if (boxKey !== this.lastWorkspaceBoxKey) {
             this.lastWorkspaceBoxKey = boxKey;
@@ -1706,16 +1741,19 @@ export class V2Controller {
         }
         // 左手：拇指+食指捏住 X / Y / Z 轴拖动 → 相对旋转坐标系（原点锁定，三轴整体联动）
         controllerStatus = this.updateAxisGrab(left, overlay, now);
-        // V2.5 左手手势式增量缩放（抓轴优先：拖轴期间手势状态机复位）。
-        // 一次完整姿态转换（闭合→张开 / 张开→闭合）= 一次固定比例缩放（250ms 动画）；
+        // V2.6 左手双指捏合缩放（pinch-spread，轴优先）：捏合后再决定方向——
+        // 慢慢张开 = 放大一次；慢慢捏合 = 缩小一次；快速相位是准备动作不触发。
+        // 碰到坐标轴（拖轴中 / 捏合点压在轴上）= 操作坐标轴，手势状态机复位。
         // 手保持不动 → zoomFactor 恒为 1，相机绝不移动。仅视口操作。
         let zoomResult: HandZoomUpdateResult | null = null;
         if (this.spatialSettings.handZoomEnabled && overlay) {
           zoomResult = this.handZoom.update({
             hand: left.detected
-              ? { detected: true, heldMs: left.heldMs, landmarks: left.landmarks, handednessConfidence: left.handednessConfidence, pinching: left.pinch.pinching }
+              ? { detected: true, heldMs: left.heldMs, landmarks: left.landmarks, handednessConfidence: left.handednessConfidence }
               : null,
             axisDragActive: this.axisGrab.dragState !== 'IDLE',
+            axisHover: this.lastAxisHover,
+            pinching: left.pinch.pinching,
             dtSec,
             timeSec: now / 1000,
             // V2.5 画幅修正：张开度按真实视频宽高比还原各向同性几何，

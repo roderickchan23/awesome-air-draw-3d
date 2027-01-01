@@ -61,24 +61,36 @@ export interface HandTrackingDebug {
     videoWidth: number;
     videoHeight: number;
   };
-  /** V2.5：左手手势式缩放诊断（?debugHands=1）。 */
+  /** V2.6：左手双指捏合缩放诊断（?debugHands=1）。 */
   zoom?: {
-    stablePose: string;
-    pendingPose: string | null;
-    pendingHeldMs: number;
     pose: string;
-    rawOpenness: number;
-    filteredOpenness: number;
+    rawPinchDistance: number;
+    pinchDistance: number | null;
+    motionMs: number;
+    lastPhaseMs: number | null;
+    lastPhaseSlow: boolean | null;
     event: string | null;
     zoomFactor: number;
     animating: boolean;
-    fingers: number[];
     palmScale: number;
     rejected: string | null;
-    openThreshold: number;
-    closedThreshold: number;
+    pinchedEnter: number;
+    pinchedExit: number;
+    spreadEnter: number;
+    spreadExit: number;
+    slowPhaseMs: number;
     step: number;
     videoAspect: number;
+    /** V2.5.1 防重复执行 + 相机/坐标系变换诊断（可选：替身测试环境可缺省）。 */
+    gestureEventCount?: number;
+    zoomCommandCount?: number;
+    lastProcessedSequenceId?: number;
+    transitionSeq?: number;
+    cameraDistance?: number | null;
+    cameraZoomPercent?: number | null;
+    boxDimensions?: [number, number, number] | null;
+    gizmoScale?: [number, number, number] | null;
+    boxQuaternion?: [number, number, number, number] | null;
   };
 }
 
@@ -129,21 +141,36 @@ export function formatHandTrackingDebug(d: HandTrackingDebug): string {
   }
   if (d.zoom) {
     const z = d.zoom;
-    lines.push(`LEFT HAND ZOOM DEBUG (gesture)`);
+    const pd = z.pinchDistance !== null && z.pinchDistance !== undefined ? z.pinchDistance.toFixed(3) : '-';
+    lines.push(`ZOOM DIAGNOSTICS (pinch-spread)`);
     lines.push(
-      `  stable=${z.stablePose} pending=${z.pendingPose ?? '-'}(${Math.round(z.pendingHeldMs)}ms) pose=${z.pose} rejected=${z.rejected ?? 'none'}`
+      `  pose=${z.pose} motion=${Math.round(z.motionMs)}ms rejected=${z.rejected ?? 'none'} ` +
+      `lastPhase=${z.lastPhaseMs !== null && z.lastPhaseMs !== undefined ? z.lastPhaseMs + 'ms' : '-'}` +
+      `${z.lastPhaseSlow === false ? '(fast/prep)' : z.lastPhaseSlow ? '(slow)' : ''}`
     );
     lines.push(
-      `  palmScale=${z.palmScale.toFixed(3)} aspect=${z.videoAspect.toFixed(3)} animating=${z.animating}`
+      `  pinchDistance raw=${z.rawPinchDistance.toFixed(3)} filtered=${pd} ` +
+      `(pinched<=${z.pinchedEnter.toFixed(2)} exit>${z.pinchedExit.toFixed(2)} ` +
+      `spread>=${z.spreadEnter.toFixed(2)} exit<${z.spreadExit.toFixed(2)} slow>=${Math.round(z.slowPhaseMs)}ms step=${z.step.toFixed(2)})`
     );
     lines.push(
-      `  openness raw=${z.rawOpenness.toFixed(3)} filtered=${z.filteredOpenness.toFixed(3)} ` +
-      `(closed<=${z.closedThreshold.toFixed(2)} open>=${z.openThreshold.toFixed(2)} step=${z.step.toFixed(2)})`
+      `  sequenceId=${z.transitionSeq ?? '-'} lastProcessed=${z.lastProcessedSequenceId ?? '-'} ` +
+      `gestureEvents=${z.gestureEventCount ?? '-'} zoomCommands=${z.zoomCommandCount ?? '-'} ` +
+      `animation=${z.animating ? 'ACTIVE' : 'IDLE'} lastEvent=${z.event ?? 'none'}`
     );
-    lines.push(
-      `  fingers[i,m,r,l,t]=${z.fingers.map((v) => v.toFixed(2)).join(',')} ` +
-      `lastEvent=${z.event ?? 'none'} frameFactor=${z.zoomFactor === 1 ? '1' : z.zoomFactor.toFixed(4)}`
-    );
+    if (z.cameraDistance !== undefined || z.cameraZoomPercent !== undefined) {
+      lines.push(
+        `  camera: distance=${z.cameraDistance !== null && z.cameraDistance !== undefined ? z.cameraDistance.toFixed(1) : '-'} ` +
+        `zoom=${z.cameraZoomPercent !== null && z.cameraZoomPercent !== undefined ? Math.round(z.cameraZoomPercent) + '%' : '-'} ` +
+        `source=${z.event ? 'GESTURE' : 'NONE'}`
+      );
+    }
+    if (z.boxDimensions || z.gizmoScale) {
+      lines.push(
+        `  coord frame: gizmoScale=${z.gizmoScale ? z.gizmoScale.map((v) => v.toFixed(3)).join(',') : '-'} ` +
+        `box=${z.boxDimensions ? z.boxDimensions.map((v) => v.toFixed(1)).join('x') : 'none'}`
+      );
+    }
   }
   return lines.join('\n');
 }
