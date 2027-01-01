@@ -1,28 +1,32 @@
 import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 
 /**
- * V2.6 双指捏合缩放（pinch-spread，替代 V2.5 的五指张开度手势）。
+ * V2.7 双指捏合缩放（pinch-spread，严格慢速 + 终点驻留确认）。
  *
- * 手势度量：归一化拇指-食指间距
+ * 手势度量：归一化拇指-食指间距（每帧原始值，不做低通）
  *   d = dist(拇指尖 4 ↔ 食指尖 8，画幅修正) ÷ 掌宽(dist(5,17)，画幅修正)
  * 与抓轴捏合（GestureDetector）同一口径：捏合起始阈值 0.28 对齐 pinchedEnter。
  *
  * 状态（滞后带，抑制阈值抖动）：
  *   d ≤ pinchedEnter(0.28) → PINCHED（捏合）   d ≥ spreadEnter(0.80) → SPREAD（张开）
- *   两阈值之间：保持原状态（离开带：d>pinchedExit(0.40) 算开始张开；d<spreadExit(0.65) 算开始收拢）
+ *   离开带：d > pinchedExit(0.40) 才开始「张开相位」；d < spreadExit(0.65) 才开始「收拢相位」。
  *
- * 相位 = 从一态穿越到对侧态（带内穿越时长按真实时间计，帧率无关）：
- *   PINCHED → SPREAD = 放大一次：相机距离 × (1 − step)
- *   SPREAD → PINCHED = 缩小一次：相机距离 ÷ (1 − step)（与放大互逆可精确还原）
- *   慢速相位（穿越时长 ≥ slowPhaseSec）→ 触发；快速相位 → 视为准备动作，不触发：
- *     · 快速先捏合（准备）→ 再慢慢张开 → 只识别为「放大」（用户场景）
- *     · 慢慢捏合 → 缩小；随后快速张开（准备）不触发放大 → 可连续慢速捏合连续缩小
- *     · 保持 PINCHED / SPREAD 不动 → 相机绝不移动
+ * V2.7 关键修正（实机反馈「太过灵敏，所有动作都识别到了」）：
+ *   1) 相位时长用**原始 d** 的穿越时间测量。旧版用 EMA 低通后的 d 测时：实拍视频逐帧复算表明，
+ *      真实 33–134ms 的自然快速穿越经滤波滞后被拉长到 200–900ms，几乎任何手指动作都被判「慢」。
+ *   2) 慢速阈值默认 400ms（带内 0.40↔0.80 的穿越时间）。两段实拍视频全部自然动作的带内穿越中
+ *      13/14 在 33–134ms，唯一的长穿越（366ms）终点驻留为 0 又被规则 3 拦截。
+ *   3) 终点驻留确认（默认 200ms）：慢速相位到达对侧态后，必须在该姿态稳住 ≥ arrivalDwellSec
+ *      才触发；自然动作扫过极端姿势时不会停留，因此不触发；有意的缩放会在终点停住。
+ *   4) 快速相位（< slowPhaseSec）= 准备动作：立即切换状态、不触发、不要求驻留：
+ *        · 快速先捏合（准备）→ 再慢慢张开 → 只识别为「放大」
+ *        · 慢慢捏合 → 缩小；随后快速张开（准备）不触发放大 → 可连续慢速捏合连续缩小
+ *        · 保持 PINCHED / SPREAD 不动 → 相机绝不移动
  *
  * 轴优先（碰到坐标轴 = 操作坐标轴）：
- *   - 抓轴拖动中（axisDragActive）或 捏合点正压在轴上（axisHover && 捏合中）→ 状态机复位，
- *     本段手势作废（不缩放）；抓轴释放后的张开只确立 SPREAD 基线，不会放大。
- *   - 与抓轴捏合阈值同口径 → 能触发抓取的捏合必然先被轴交互捕获。
+ *   - 抓轴拖动中（axisDragActive）或 捏合点正压在轴上且处于捏合（axisHover && pinching）→
+ *     状态机复位，本段手势作废（不缩放）；抓轴释放后的张开只确立 SPREAD 基线，不会放大。
+ *   - 收拢相位终点压在轴上 → 抑制缩小并复位（抓轴永远优先）。
  *
  * 防重复执行（沿用 V2.5.1）：稳定转换唯一 sequenceId + acceptTransition 水位闸门 +
  *   动画激活期不启动新动画（命令丢弃，需新的完整慢速相位）；冷却为第三道防线。
@@ -38,19 +42,21 @@ export interface HandZoomConfig {
   /** 离开张开带的退出阈值（收拢相位的运动起点）：d < 该值视为开始收拢。 */
   spreadExit: number;
   /**
-   * 慢速相位阈值（秒）：相位带内穿越时长 ≥ 该值视为有意的缩放；< 该值为快速准备动作。
-   * 带内穿越约占完整手势总时长的 45%–50%（快速捏合总时长 ~0.2s → 带内 ~0.1s；
-   * 慢速手势总时长 ≥0.5s → 带内 ≥0.22s），默认 0.20s 居中分隔。
+   * 慢速相位阈值（秒）：相位带内（exit↔enter）穿越时长 ≥ 该值视为有意的缩放；
+   * < 该值为快速准备动作。按原始 d 计时，无滤波滞后。
    */
   slowPhaseSec: number;
+  /**
+   * 终点驻留确认（秒）：慢速相位到达对侧态后，必须在终点姿态保持 ≥ 该时长才触发事件
+   * （自然动作扫过极端姿势不会停留 → 不误触；有意缩放会在终点停住）。
+   */
+  arrivalDwellSec: number;
   /** 事件冷却（秒）。 */
   cooldownSec: number;
   /** 单次缩放动画时长（秒，smoothStep 插值）。 */
   animationSec: number;
   /** 每次手势的缩放步长（0.20 = 放大 20%：×0.8；缩小 ÷0.8 可精确还原）。 */
   step: number;
-  /** 捏合距离低通滤波系数（0..1，按时间归一化）。 */
-  smoothingAlpha: number;
   /** 手部置信度低于该值不参与手势。 */
   minConfidence: number;
   /** 相机距离下限 = 基准距离 × minFactor（由 overlay 应用层夹紧）。 */
@@ -64,11 +70,11 @@ export const DEFAULT_HAND_ZOOM_CONFIG: HandZoomConfig = {
   pinchedExit: 0.40,
   spreadEnter: 0.80,
   spreadExit: 0.65,
-  slowPhaseSec: 0.20,
+  slowPhaseSec: 0.40,
+  arrivalDwellSec: 0.20,
   cooldownSec: 0.35,
   animationSec: 0.25,
   step: 0.20,
-  smoothingAlpha: 0.25,
   minConfidence: 0.5,
   minFactor: 0.35,
   maxFactor: 2.2
@@ -77,6 +83,9 @@ export const DEFAULT_HAND_ZOOM_CONFIG: HandZoomConfig = {
 /** 相机距离夹紧因子（CameraOverlayWorkspace 与本模块共用，避免两处发散）。 */
 export const CAMERA_MIN_FACTOR = DEFAULT_HAND_ZOOM_CONFIG.minFactor;
 export const CAMERA_MAX_FACTOR = DEFAULT_HAND_ZOOM_CONFIG.maxFactor;
+
+/** 终点驻留的容差：d 在 enter 阈值内侧该范围内抖动不打断驻留计时（抗关键点噪声）。 */
+export const ARRIVAL_DWELL_SLACK = 0.04;
 
 export type PinchPose = 'UNKNOWN' | 'PINCHED' | 'SPREAD';
 export type ZoomEvent = 'ZOOM_IN' | 'ZOOM_OUT';
@@ -88,7 +97,7 @@ export interface GestureTransition {
   sequenceId: number;
   /** 时间戳（秒，与 update.timeSec 同一时钟）。 */
   timestamp: number;
-  /** 该相位的带内穿越时长（秒）。 */
+  /** 该相位的带内穿越时长（秒，按原始间距计时）。 */
   phaseDurationSec: number;
 }
 
@@ -126,10 +135,12 @@ export interface HandZoomUpdateResult {
   sequenceId: number;
   /** 本帧的捏合/张开状态（UNKNOWN = 未确立 / 已复位）。 */
   pose: PinchPose;
-  /** 滤波后的归一化捏合距离（无手 null）。 */
+  /** 归一化捏合距离（原始值，无手 null）。 */
   pinchDistance: number | null;
   /** 当前相位已运动时长（ms；未在运动中 0）。 */
   motionMs: number;
+  /** 当前终点驻留已确认时长（ms；未在驻留确认中 0）。 */
+  dwellMs: number;
   /** 本帧相机距离乘子（动画进行中 ≠ 1；其余恒为 1——手不动则相机不动）。 */
   zoomFactor: number;
   /** 缩放动画是否进行中（指示徽标用）。 */
@@ -163,8 +174,13 @@ function smoothStep(t: number): number {
 export class HandZoomController {
   private cfg: HandZoomConfig;
   private pose: PinchPose = 'UNKNOWN';
+  /** 当前相位开始时刻（秒；d 离开源态退出阈值的第一帧）。 */
   private motionStartSec: number | null = null;
-  private smoothed: number | null = null;
+  /** 慢速候选到达终点态的时刻（秒；驻留确认计时起点）。 */
+  private arrivalStartSec: number | null = null;
+  /** 到达终点时的带内穿越时长（秒）。 */
+  private pendingPhaseSec: number | null = null;
+  private lastD: number | null = null;
   private cooldownUntilSec = -1;
   // 动画（factor 空间）：组合各帧乘子 = 精确的 from → to
   private animFrom = 1;
@@ -185,6 +201,7 @@ export class HandZoomController {
   private lastAnimating = false;
   private lastZoomFactor = 1;
   private lastMotionMs = 0;
+  private lastDwellMs = 0;
   private lastPhaseMs: number | null = null;
   private lastPhaseSlow: boolean | null = null;
 
@@ -197,9 +214,9 @@ export class HandZoomController {
     return this.pose;
   }
 
-  /** 滤波后的归一化捏合距离。 */
+  /** 当前归一化捏合距离（原始值）。 */
   get pinchDistance(): number | null {
-    return this.smoothed;
+    return this.lastD;
   }
 
   configure(patch: Partial<HandZoomConfig>): void {
@@ -210,7 +227,9 @@ export class HandZoomController {
   reset(): void {
     this.pose = 'UNKNOWN';
     this.motionStartSec = null;
-    this.smoothed = null;
+    this.arrivalStartSec = null;
+    this.pendingPhaseSec = null;
+    this.lastD = null;
     this.cooldownUntilSec = -1;
     this.animFrom = 1;
     this.animTo = 1;
@@ -224,17 +243,21 @@ export class HandZoomController {
   private resetPoseMachine(): void {
     this.pose = 'UNKNOWN';
     this.motionStartSec = null;
-    this.smoothed = null;
+    this.arrivalStartSec = null;
+    this.pendingPhaseSec = null;
+    this.lastD = null;
     this.lastPalmCenter = null;
     this.lastReject = null;
   }
 
-  /** V2.6 诊断快照（?debugHands=1 面板用）：不改变任何行为。 */
+  /** V2.7 诊断快照（?debugHands=1 面板用）：不改变任何行为。 */
   debugSnapshot(): {
     pose: PinchPose;
     rawPinchDistance: number;
     pinchDistance: number | null;
     motionMs: number;
+    dwellMs: number;
+    arrivalPending: boolean;
     lastPhaseMs: number | null;
     lastPhaseSlow: boolean | null;
     event: ZoomEvent | null;
@@ -247,6 +270,7 @@ export class HandZoomController {
     spreadEnter: number;
     spreadExit: number;
     slowPhaseMs: number;
+    dwellMsCfg: number;
     step: number;
     gestureEventCount: number;
     zoomCommandCount: number;
@@ -256,8 +280,10 @@ export class HandZoomController {
     return {
       pose: this.pose,
       rawPinchDistance: this.lastRaw,
-      pinchDistance: this.smoothed,
+      pinchDistance: this.lastD,
       motionMs: this.lastMotionMs,
+      dwellMs: this.lastDwellMs,
+      arrivalPending: this.arrivalStartSec !== null,
       lastPhaseMs: this.lastPhaseMs,
       lastPhaseSlow: this.lastPhaseSlow,
       event: this.lastEvent,
@@ -270,6 +296,7 @@ export class HandZoomController {
       spreadEnter: this.cfg.spreadEnter,
       spreadExit: this.cfg.spreadExit,
       slowPhaseMs: Math.round(this.cfg.slowPhaseSec * 1000),
+      dwellMsCfg: Math.round(this.cfg.arrivalDwellSec * 1000),
       step: this.cfg.step,
       gestureEventCount: this.gestureEventCount,
       zoomCommandCount: this.zoomCommandCount,
@@ -283,8 +310,9 @@ export class HandZoomController {
       event: null,
       sequenceId: 0,
       pose: this.pose,
-      pinchDistance: this.smoothed,
+      pinchDistance: null,
       motionMs: 0,
+      dwellMs: 0,
       zoomFactor: 1,
       animating: this.animStartSec >= 0,
       justReset: false,
@@ -414,71 +442,118 @@ export class HandZoomController {
     }
 
     // 归一化捏合距离（与 GestureDetector 同口径：dist(4,8) ÷ 掌宽，均画幅修正）。
+    // V2.7：状态机与测时全部使用**原始值**——不做低通滤波（EMA 滞后会把 30–130ms 的自然
+    // 快速穿越拉长到 200–900ms，导致「所有动作都被识别」）。噪声由滞后带 + 终点驻留抵抗。
     const rawD = dist2(lm[4], lm[8], aspect) / Math.max(palmW, 1e-4);
     this.lastRaw = rawD;
-    // 低通滤波按时间归一化（以 60fps 为基准）：帧率不同时轨迹一致。
-    const a = 1 - Math.pow(1 - this.cfg.smoothingAlpha, Math.max(0, input.dtSec) * 60);
-    this.smoothed = this.smoothed === null ? rawD : a * rawD + (1 - a) * this.smoothed;
-    const d = this.smoothed;
+    this.lastD = rawD;
+    const d = rawD;
     const t = input.timeSec;
     res.pinchDistance = d;
 
-    // ---- 滞后双态 + 相位计时状态机 ----
+    // ---- 滞后双态 + 相位计时 + 终点驻留确认状态机 ----
     if (this.pose === 'UNKNOWN') {
+      this.motionStartSec = null;
+      this.arrivalStartSec = null;
+      this.pendingPhaseSec = null;
       if (d <= this.cfg.pinchedEnter) {
         this.pose = 'PINCHED'; // 基线（不触发）
-        this.motionStartSec = null;
       } else if (d >= this.cfg.spreadEnter) {
         this.pose = 'SPREAD'; // 基线（不触发）
-        this.motionStartSec = null;
       }
     } else if (this.pose === 'PINCHED') {
       if (this.motionStartSec === null) {
         // 离开捏合带 → 张开相位开始计时
         if (d > this.cfg.pinchedExit) this.motionStartSec = t;
-      } else if (d >= this.cfg.spreadEnter) {
-        // 张开完成：带内穿越时长决定是否触发
-        const dur = Math.max(0, t - this.motionStartSec);
-        this.motionStartSec = null;
-        this.pose = 'SPREAD';
-        this.completePhase('ZOOM_IN', dur, t, res);
-      } else if (d <= this.cfg.pinchedEnter) {
-        // 中途回落：本次张开作废
-        this.motionStartSec = null;
+      } else if (this.arrivalStartSec === null) {
+        if (d >= this.cfg.spreadEnter) {
+          const dur = Math.max(0, t - this.motionStartSec);
+          if (dur < this.cfg.slowPhaseSec) {
+            // 快速相位 = 准备动作：立即切到 SPREAD，不触发
+            this.motionStartSec = null;
+            this.pose = 'SPREAD';
+            this.completePhase('ZOOM_IN', dur, t, res);
+          } else {
+            // 慢速候选：进入终点驻留确认（手在张开位稳住才触发）
+            this.arrivalStartSec = t;
+            this.pendingPhaseSec = dur;
+          }
+        } else if (d <= this.cfg.pinchedEnter) {
+          // 中途回落：本次张开作废
+          this.motionStartSec = null;
+        }
+      } else {
+        // 慢速候选已到达张开位，等待驻留确认
+        if (d < this.cfg.spreadEnter - ARRIVAL_DWELL_SLACK) {
+          this.arrivalStartSec = null;
+          this.pendingPhaseSec = null;
+          if (d <= this.cfg.pinchedEnter) this.motionStartSec = null; // 退回捏合端 → 整段作废
+        } else if (t - this.arrivalStartSec >= this.cfg.arrivalDwellSec) {
+          const dur = this.pendingPhaseSec ?? 0;
+          this.arrivalStartSec = null;
+          this.pendingPhaseSec = null;
+          this.motionStartSec = null;
+          this.pose = 'SPREAD';
+          this.completePhase('ZOOM_IN', dur, t, res);
+        }
       }
     } else {
       // SPREAD
       if (this.motionStartSec === null) {
         // 离开张开带 → 收拢相位开始计时
         if (d < this.cfg.spreadExit) this.motionStartSec = t;
-      } else if (d <= this.cfg.pinchedEnter) {
-        // 收拢完成。捏合点压在轴上 → 这是抓轴意图（轴优先），不缩小并复位。
-        const dur = Math.max(0, t - this.motionStartSec);
-        this.motionStartSec = null;
-        if (input.axisHover) {
-          this.lastPhaseMs = Math.round(dur * 1000);
-          this.lastPhaseSlow = null;
-          this.pose = 'UNKNOWN';
-          this.lastReject = 'axis-zone';
-        } else {
+      } else if (this.arrivalStartSec === null) {
+        if (d <= this.cfg.pinchedEnter) {
+          const dur = Math.max(0, t - this.motionStartSec);
+          if (input.axisHover) {
+            // 捏合点压在轴上 → 这是抓轴意图（轴优先），不缩小并复位。
+            this.lastPhaseMs = Math.round(dur * 1000);
+            this.lastPhaseSlow = null;
+            this.motionStartSec = null;
+            this.pose = 'UNKNOWN';
+            this.lastReject = 'axis-zone';
+          } else if (dur < this.cfg.slowPhaseSec) {
+            // 快速相位 = 准备动作：立即切到 PINCHED，不触发
+            this.motionStartSec = null;
+            this.pose = 'PINCHED';
+            this.completePhase('ZOOM_OUT', dur, t, res);
+          } else {
+            // 慢速候选：进入终点驻留确认
+            this.arrivalStartSec = t;
+            this.pendingPhaseSec = dur;
+          }
+        } else if (d >= this.cfg.spreadEnter) {
+          // 中途回升：本次收拢作废
+          this.motionStartSec = null;
+        }
+      } else {
+        // 慢速候选已到达捏合位，等待驻留确认
+        if (d > this.cfg.pinchedEnter + ARRIVAL_DWELL_SLACK) {
+          this.arrivalStartSec = null;
+          this.pendingPhaseSec = null;
+          if (d >= this.cfg.spreadEnter) this.motionStartSec = null; // 退回张开端 → 整段作废
+        } else if (t - this.arrivalStartSec >= this.cfg.arrivalDwellSec) {
+          const dur = this.pendingPhaseSec ?? 0;
+          this.arrivalStartSec = null;
+          this.pendingPhaseSec = null;
+          this.motionStartSec = null;
           this.pose = 'PINCHED';
           this.completePhase('ZOOM_OUT', dur, t, res);
         }
-      } else if (d >= this.cfg.spreadEnter) {
-        // 中途回升：本次收拢作废
-        this.motionStartSec = null;
       }
     }
 
     res.pose = this.pose;
     res.motionMs = this.motionStartSec !== null ? Math.max(0, (t - this.motionStartSec) * 1000) : 0;
+    res.dwellMs = this.arrivalStartSec !== null ? Math.max(0, (t - this.arrivalStartSec) * 1000) : 0;
     this.lastMotionMs = res.motionMs;
+    this.lastDwellMs = res.dwellMs;
 
     applyAnim(input.timeSec);
     return res;
   }
 
-  /** 相位完成：慢速（≥ slowPhaseSec）→ 生成转换事件并派发；快速 → 仅视为准备动作。 */
+  /** 相位完成：慢速（≥ slowPhaseSec，且已在终点驻留确认）→ 生成转换事件并派发。 */
   private completePhase(dir: ZoomEvent, durSec: number, timeSec: number, res: HandZoomUpdateResult): void {
     const durMs = Math.round(durSec * 1000);
     this.lastPhaseMs = durMs;

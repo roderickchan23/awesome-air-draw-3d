@@ -55,12 +55,15 @@ async function main() {
       const raw = pairs.map(([tip, pip]) => dist(lm[tip], w, ar) / Math.max(dist(lm[pip], w, ar), 1e-6));
       const palmW = Math.max(dist(lm[5], lm[17], ar), 1e-6);
       const thumbSpan = dist(lm[4], lm[17], ar) / palmW;
+      // V2.6 捏合缩放：归一化拇指-食指间距（与运行时 HandZoomController 同口径）。
+      const pinch = dist(lm[4], lm[8], ar) / palmW;
       const fingers = raw.map((r) => clamp01((r - FC) / (FO - FC)));
       fingers.push(clamp01((thumbSpan - TC) / (TO - TC)));
       const openness = fingers.reduce((s, v) => s + v, 0) / 5;
       rec.hands.push({
         label: handed[i]?.[0]?.categoryName ?? '?', score: +(handed[i]?.[0]?.score ?? 0).toFixed(3),
         raw4: raw.map((v) => +v.toFixed(3)), thumbSpan: +thumbSpan.toFixed(3),
+        pinch: +pinch.toFixed(3),
         openness: +openness.toFixed(3)
       });
     }

@@ -22,8 +22,11 @@ export interface SpatialSettings {
   handZoomPinchedThreshold: number;
   /** V2.6：张开判定阈值（≥ 该值判 SPREAD）。 */
   handZoomSpreadThreshold: number;
-  /** V2.6：慢速相位阈值（ms）：相位带内穿越时长 ≥ 该值为有意缩放，< 该值为快速准备动作。 */
+  /** V2.6/V2.7：慢速相位阈值（ms）：相位带内穿越时长（按原始间距计时）≥ 该值为有意缩放，
+   *  < 该值为快速准备动作。默认 400ms（实拍自然动作带内穿越多为 30–130ms）。 */
   handZoomSlowPhaseMs: number;
+  /** V2.7：终点驻留确认（ms）：慢速相位到达对侧姿态后需稳住该时长才触发（先站稳再缩放）。 */
+  handZoomDwellMs: number;
   /** V2.6：事件冷却（ms）。 */
   handZoomCooldownMs: number;
   /** V2.6：单次缩放动画时长（ms）。 */
@@ -47,7 +50,8 @@ export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
   handZoomStep: 0.20,
   handZoomPinchedThreshold: 0.28,
   handZoomSpreadThreshold: 0.80,
-  handZoomSlowPhaseMs: 200,
+  handZoomSlowPhaseMs: 400,
+  handZoomDwellMs: 200,
   handZoomCooldownMs: 350,
   handZoomAnimMs: 250
 };
@@ -98,7 +102,8 @@ const TEMPLATE = `
   <h3>捏合缩放（高级）</h3>
   <label class="field"><span>捏合判定阈值（≤）</span><input type="number" step="0.01" min="0.1" max="0.5" data-s="handZoomPinchedThreshold" /></label>
   <label class="field"><span>张开判定阈值（≥）</span><input type="number" step="0.05" min="0.5" max="1.5" data-s="handZoomSpreadThreshold" /></label>
-  <label class="field"><span>慢速相位阈值 (ms)</span><input type="number" step="10" min="80" max="800" data-s="handZoomSlowPhaseMs" /></label>
+  <label class="field"><span>慢速相位阈值 (ms)</span><input type="number" step="10" min="100" max="2000" data-s="handZoomSlowPhaseMs" /></label>
+  <label class="field"><span>终点驻留确认 (ms)</span><input type="number" step="10" min="0" max="1000" data-s="handZoomDwellMs" /></label>
   <label class="field"><span>事件冷却 (ms)</span><input type="number" step="10" min="100" max="2000" data-s="handZoomCooldownMs" /></label>
   <label class="field"><span>缩放动画时长 (ms)</span><input type="number" step="10" min="80" max="1000" data-s="handZoomAnimMs" /></label>
   <p class="plain-hint">输出为「空间曲线实体 Spatial Curve Model」，具有真实管状直径与封闭端盖；不同于二维拉伸实体。</p>

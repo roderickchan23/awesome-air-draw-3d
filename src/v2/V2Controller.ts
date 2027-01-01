@@ -1215,7 +1215,8 @@ export class V2Controller {
       this.overlay?.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
     }
     if (key === 'handZoomStep' || key === 'handZoomPinchedThreshold' || key === 'handZoomSpreadThreshold' ||
-        key === 'handZoomSlowPhaseMs' || key === 'handZoomCooldownMs' || key === 'handZoomAnimMs') {
+        key === 'handZoomSlowPhaseMs' || key === 'handZoomDwellMs' || key === 'handZoomCooldownMs' ||
+        key === 'handZoomAnimMs') {
       // V2.6：捏合缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
       const s = this.spatialSettings;
       const step = Number.isFinite(s.handZoomStep) ? Math.min(0.5, Math.max(0.05, s.handZoomStep)) : 0.20;
@@ -1229,8 +1230,11 @@ export class V2Controller {
       const pinchedExit = pinched + 0.12;
       const spreadExit = Math.max(pinched + 0.15, spread - 0.15);
       const slowMs = Number.isFinite(s.handZoomSlowPhaseMs)
-        ? Math.min(800, Math.max(80, s.handZoomSlowPhaseMs)) : 200;
+        ? Math.min(2000, Math.max(100, s.handZoomSlowPhaseMs)) : 400;
       s.handZoomSlowPhaseMs = slowMs;
+      const dwellMs = Number.isFinite(s.handZoomDwellMs)
+        ? Math.min(1000, Math.max(0, s.handZoomDwellMs)) : 200;
+      s.handZoomDwellMs = dwellMs;
       const cooldownMs = Number.isFinite(s.handZoomCooldownMs)
         ? Math.min(2000, Math.max(100, s.handZoomCooldownMs)) : 350;
       s.handZoomCooldownMs = cooldownMs;
@@ -1244,6 +1248,7 @@ export class V2Controller {
         spreadEnter: spread,
         spreadExit,
         slowPhaseSec: slowMs / 1000,
+        arrivalDwellSec: dwellMs / 1000,
         cooldownSec: cooldownMs / 1000,
         animationSec: animMs / 1000
       });

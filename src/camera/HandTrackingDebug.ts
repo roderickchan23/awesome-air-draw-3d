@@ -67,6 +67,11 @@ export interface HandTrackingDebug {
     rawPinchDistance: number;
     pinchDistance: number | null;
     motionMs: number;
+    /** V2.7：当前终点驻留确认已累计时长（ms）与是否在驻留确认中。 */
+    dwellMs?: number;
+    arrivalPending?: boolean;
+    /** V2.7：配置的驻留确认时长（ms）。 */
+    dwellMsCfg?: number;
     lastPhaseMs: number | null;
     lastPhaseSlow: boolean | null;
     event: string | null;
@@ -144,14 +149,17 @@ export function formatHandTrackingDebug(d: HandTrackingDebug): string {
     const pd = z.pinchDistance !== null && z.pinchDistance !== undefined ? z.pinchDistance.toFixed(3) : '-';
     lines.push(`ZOOM DIAGNOSTICS (pinch-spread)`);
     lines.push(
-      `  pose=${z.pose} motion=${Math.round(z.motionMs)}ms rejected=${z.rejected ?? 'none'} ` +
+      `  pose=${z.pose} motion=${Math.round(z.motionMs)}ms ` +
+      `dwell=${z.arrivalPending ? Math.round(z.dwellMs ?? 0) + 'ms/' + Math.round(z.dwellMsCfg ?? 0) + 'ms' : 'idle'} ` +
+      `rejected=${z.rejected ?? 'none'} ` +
       `lastPhase=${z.lastPhaseMs !== null && z.lastPhaseMs !== undefined ? z.lastPhaseMs + 'ms' : '-'}` +
       `${z.lastPhaseSlow === false ? '(fast/prep)' : z.lastPhaseSlow ? '(slow)' : ''}`
     );
     lines.push(
-      `  pinchDistance raw=${z.rawPinchDistance.toFixed(3)} filtered=${pd} ` +
+      `  pinchDistance d=${pd} (raw=${z.rawPinchDistance.toFixed(3)}; 原始值计时，无滤波) ` +
       `(pinched<=${z.pinchedEnter.toFixed(2)} exit>${z.pinchedExit.toFixed(2)} ` +
-      `spread>=${z.spreadEnter.toFixed(2)} exit<${z.spreadExit.toFixed(2)} slow>=${Math.round(z.slowPhaseMs)}ms step=${z.step.toFixed(2)})`
+      `spread>=${z.spreadEnter.toFixed(2)} exit<${z.spreadExit.toFixed(2)} ` +
+      `slow>=${Math.round(z.slowPhaseMs)}ms dwell>=${Math.round(z.dwellMsCfg ?? 0)}ms step=${z.step.toFixed(2)})`
     );
     lines.push(
       `  sequenceId=${z.transitionSeq ?? '-'} lastProcessed=${z.lastProcessedSequenceId ?? '-'} ` +

@@ -140,9 +140,9 @@ function rampD(from: number, to: number, ms: number, dt = F60): DriveFrame[] {
   return Array.from({ length: n }, (_, i) => ({ d: from + ((to - from) * (i + 1)) / n, dt }));
 }
 
-// 相位时长：慢速 800ms（带内穿越 ≈300ms + 滤波滞后 ≫ 200ms 阈值）；
-// 快速 120ms（带内 ≈45ms + 滞后 ≪ 200ms 阈值）。
-const SLOW_MS = 800;
+// 相位时长（V2.7：原始间距计时，无滤波滞后；slowPhaseSec=400ms，dwell=200ms）：
+// 慢速 1200ms 全行程 → 带内穿越(0.40↔0.80) ≈ 480ms ≥ 400ms；快速 120ms → 带内 ≈ 48ms ≪ 400ms。
+const SLOW_MS = 1200;
 const FAST_MS = 120;
 const SPREAD_D = 1.1;
 const PINCH_D = 0.10;
@@ -339,6 +339,97 @@ describe('V2.6 折返取消与阈值噪声', () => {
 });
 
 // =====================================================================
+// V2.7 防误触：原始间距计时（无滤波滞后）+ 慢速阈值 + 终点驻留确认
+// 实拍视频逐帧统计：自然动作的带内穿越时长 13/14 在 33–134ms；
+// 旧版对 EMA 后间距计时把它们拉长到 200–900ms → 所有动作都被识别。
+// =====================================================================
+describe('V2.7 防误触：慢速阈值 + 终点驻留确认', () => {
+  it('12b. 自然快速连续开合（实拍典型 60–200ms 带内穿越，复刻多种速度）→ 0 事件', () => {
+    const ctl = new HandZoomController();
+    let frames: DriveFrame[] = [...baseSpread()];
+    const ramps = [60, 90, 120, 160, 200];
+    for (const r of ramps) {
+      frames = frames.concat(
+        rampD(SPREAD_D, PINCH_D, r), holdD(PINCH_D, 120),
+        rampD(PINCH_D, SPREAD_D, r), holdD(SPREAD_D, 150)
+      );
+    }
+    const res = drive(ctl, frames);
+    expect(res.eventCount).toBe(0);
+    expect(res.dist).toBe(200);
+  });
+
+  it('12c. 慢速穿越但终点不停留（触及张开位立刻折返）→ 驻留未满足、0 事件', () => {
+    const ctl = new HandZoomController();
+    const r = drive(ctl, [
+      ...basePinched(),
+      ...rampD(PINCH_D, 0.86, SLOW_MS), // 带内 480ms 慢速到达
+      ...rampD(0.86, PINCH_D, 160),    // 到达后 2 帧内即折返（驻留 < 200ms）
+      ...holdD(PINCH_D, 300)
+    ]);
+    expect(r.eventCount).toBe(0);
+    expect(r.last.pose).toBe('PINCHED');
+  });
+
+  it('12d. 慢速穿越 + 终点驻留 ≥ dwell → 恰好一次事件，且事件在驻留确认完成后才触发', () => {
+    const ctl = new HandZoomController();
+    // 从 PINCH_D 慢速张开到 0.82（刚越过张开线）后原地驻留：到达帧无事件，驻留满 200ms 后才触发
+    const frames: DriveFrame[] = [
+      ...basePinched(),
+      ...rampD(PINCH_D, 0.82, SLOW_MS),
+      ...holdD(0.82, 400)
+    ];
+    let arrivalT: number | null = null;
+    let eventT: number | null = null;
+    let t = 20;
+    for (const f of frames) {
+      t += (f.dt ?? F60);
+      const landmarks = f.landmarks ?? (f.d === null ? null : makePinchLM(f.d));
+      const res = ctl.update({
+        hand: landmarks === null ? null : { detected: f.detected ?? true, heldMs: f.heldMs ?? 0, landmarks, handednessConfidence: f.conf ?? 0.95 },
+        axisDragActive: false, axisHover: false, pinching: false,
+        dtSec: f.dt ?? F60, timeSec: t, videoAspect: 1
+      });
+      if (arrivalT === null && res.pose === 'PINCHED' && res.pinchDistance !== null && res.pinchDistance >= 0.8) {
+        // 仍在 PINCHED 但 d 已越过张开线 → 进入驻留确认
+        arrivalT = t;
+      }
+      if (res.event) { eventT = t; }
+    }
+    expect(eventT !== null).toBe(true);
+    expect(arrivalT !== null).toBe(true);
+    expect((eventT! - arrivalT!) * 1000).toBeGreaterThanOrEqual(199); // 事件不早于到达 + 200ms 驻留
+    expect(ctl.debugSnapshot().zoomCommandCount).toBe(1);
+  });
+
+  it('12e. 驻留确认被打断（到终点后短暂离开又回来）→ 计时重置，仅一次事件', () => {
+    const ctl = new HandZoomController();
+    // 到达 0.82 后驻留 100ms → 跌回 0.70（< 0.80-0.04）→ 回到 0.82 再驻留 300ms
+    const r = drive(ctl, [
+      ...basePinched(),
+      ...rampD(PINCH_D, 0.82, SLOW_MS),
+      ...holdD(0.82, 100),
+      ...holdD(0.70, 60),
+      ...holdD(0.82, 500)
+    ]);
+    expect(r.events).toEqual(['ZOOM_IN']);
+    expect(Math.abs(r.dist - 160)).toBeLessThan(1e-9);
+  });
+
+  it('12f. 实拍快速穿越回归：带内 40ms 的完整开合即使终点长驻留也不触发（速度门槛拦截）', () => {
+    const ctl = new HandZoomController();
+    const r = drive(ctl, [
+      ...baseSpread(),
+      ...rampD(SPREAD_D, PINCH_D, 110),
+      ...holdD(PINCH_D, 600),
+      ...rampD(PINCH_D, SPREAD_D, 110),
+      ...holdD(SPREAD_D, 600)
+    ]);
+    expect(r.eventCount).toBe(0);
+  });
+});
+
+// =====================================================================
 // 相机数学与动画
 // =====================================================================
 describe('V2.6 相机数学与动画', () => {
@@ -355,16 +446,16 @@ describe('V2.6 相机数学与动画', () => {
   });
 
   it('16. 动画激活期的慢速相位 → 不启动新动画（命令丢弃）；动画结束后新慢速相位正常触发', () => {
-    const ctl = new HandZoomController({ cooldownSec: 0.1, animationSec: 1.5 });
-    // SPREAD → 慢速捏合（OUT，动画 1.5s）→ 慢速张开在该动画期内完成（≈2.3s < 2.5s 动画结束）→ 丢弃
+    const ctl = new HandZoomController({ cooldownSec: 0.1, animationSec: 2.0 });
+    // SPREAD → 慢速捏合（OUT@≈1.2s，动画 2.0s）→ 慢速张开在该动画期结束前完成（事件 ≈2.77s < 3.22s）→ 丢弃
     const r = drive(ctl, [...baseSpread(), ...slowClose(), ...slowOpen()]);
     expect(r.events).toEqual(['ZOOM_OUT']);
     expect(Math.abs(r.dist - 250)).toBeLessThan(1e-9); // 仅一次 OUT，被丢弃的 IN 未叠加
     const snap = ctl.debugSnapshot();
     expect(snap.zoomCommandCount).toBe(1);
-    expect(snap.gestureEventCount).toBeGreaterThanOrEqual(2); // 第二次慢相位已被接收但动画激活期丢弃
-    // 此后新的慢速捏合（动画已结束）→ 正常触发（尾部补足 1.5s 动画）
-    const r2 = drive(ctl, [...slowClose(), ...holdD(PINCH_D, 1200)], r.dist);
+    expect(snap.gestureEventCount).toBeGreaterThanOrEqual(2); // 第二次慢相位已到达终点驻留确认但动画激活期丢弃
+    // 此后新的慢速捏合（动画已结束）→ 正常触发（尾部补足 2.0s 动画）
+    const r2 = drive(ctl, [...slowClose(), ...holdD(PINCH_D, 2400)], r.dist);
     expect(r2.events).toEqual(['ZOOM_OUT']);
     expect(Math.abs(r2.dist - 250 / 0.8)).toBeLessThan(1e-9);
   });
