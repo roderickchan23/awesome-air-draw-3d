@@ -16,8 +16,10 @@ export interface SpatialSettings {
   backgroundMaskOpacity: number;
   /** V2.10：双手距离缩放开关（双手张开手掌：向外拉开=放大 / 向内压=缩小，连续控制；捏合绘画/抓轴时不参与）。 */
   handZoomEnabled: boolean;
-  /** 缩放灵敏度：targetPercent = entry × (distance/initial)^sensitivity。默认 1.0。 */
+  /** 缩放灵敏度：targetPercent = entry × (distance/initial)^sensitivity。V2.10.1 默认 0.6（实机调参）。 */
   handZoomSensitivity: number;
+  /** V2.10.1：单次手势允许的最大缩放幅度（%，0.30 = entry ±30%）。默认 30。 */
+  handZoomMaxGesturePct: number;
   /** 掌心距离平滑系数（时间归一化 60fps 基准 alpha，越大越跟手）。默认 0.30。 */
   handZoomSmoothing: number;
   /** 死区：双手距离变化 < N% 不响应（防手部自然抖动）。默认 2%。 */
@@ -38,9 +40,10 @@ export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
   showSmoothedStroke: true,
   backgroundMaskOpacity: 30,
   handZoomEnabled: true,
-  handZoomSensitivity: 1.0,
+  handZoomSensitivity: 0.6,
   handZoomSmoothing: 0.30,
-  handZoomDeadZonePct: 2
+  handZoomDeadZonePct: 2,
+  handZoomMaxGesturePct: 30
 };
 
 export type SpatialSettingsAction =
@@ -87,6 +90,7 @@ const TEMPLATE = `
   <label class="check"><input type="checkbox" data-s="showSmoothedStroke" /> <span>显示平滑后轨迹</span></label>
   <h3>双手距离缩放（高级）</h3>
   <label class="field"><span>缩放灵敏度（距离比的幂指数）</span><input type="number" step="0.1" min="0.2" max="3" data-s="handZoomSensitivity" /></label>
+  <label class="field"><span>单次手势最大缩放 (%)</span><input type="number" step="5" min="10" max="100" data-s="handZoomMaxGesturePct" /></label>
   <label class="field"><span>平滑系数（0.05–0.8，越大越跟手）</span><input type="number" step="0.05" min="0.05" max="0.8" data-s="handZoomSmoothing" /></label>
   <label class="field"><span>死区：距离变化 (%) 低于不响应</span><input type="number" step="0.5" min="0" max="10" data-s="handZoomDeadZonePct" /></label>
   <p class="plain-hint">输出为「空间曲线实体 Spatial Curve Model」，具有真实管状直径与封闭端盖；不同于二维拉伸实体。</p>

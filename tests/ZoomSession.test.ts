@@ -324,6 +324,9 @@ function makeTestConfig(): ZoomSessionConfigSnapshot {
       confirmSec: 0.08,
       lostExitSec: 0.18,
       minSeparationPw: 0.6,
+      minActiveSeparationPw: 0.5,
+      perGestureMaxDelta: 0.30,
+      rearmSec: 0.35,
       minFactor: 0.35,
       maxFactor: 2.2
     }
@@ -681,11 +684,14 @@ describe('V2.8 真实控制器：记录 → 导出 → 生产管线回放', () =
     expect(session.summary.zoomActiveFrames > 10).toBe(true);
     expect(session.summary.trackingDropouts).toBe(0);
     const pcts = session.frames.map((f) => f.cameraZoomPercent).filter((v): v is number => v !== null);
-    expect(pcts.some((p) => p > 130)).toBe(true);  // 拉开 → 连续放大超过 130%
-    // 压回原位 → 百分比从峰值回落到 100%（缩小方向 = percent 下降）
+    // V2.10.1：单次手势限幅 → 拉开封顶在 entry+30% ≈ 130%
     const peak = Math.max(...pcts);
-    expect(peak - pcts[pcts.length - 1]).toBeGreaterThan(50);
-    expect(Math.abs(pcts[pcts.length - 1] - 100) < 0.5).toBe(true);
+    expect(peak).toBeGreaterThan(128);
+    expect(peak).toBeLessThan(131);
+    // 压回原位 → 回撤一档（≈ entry×0.7 = 91%）：缩小方向生效；停顿后重整基线可继续
+    expect(peak - pcts[pcts.length - 1]).toBeGreaterThan(30);
+    expect(pcts[pcts.length - 1]).toBeGreaterThan(88);
+    expect(pcts[pcts.length - 1]).toBeLessThan(93);
 
     // CSV：一帧一行
     const csv = rig.controller.exportZoomRecording('csv', false);
@@ -708,9 +714,9 @@ describe('V2.8 真实控制器：记录 → 导出 → 生产管线回放', () =
     expect(report.match).toBe(true);
     expect(report.events.length).toBe(0);
     expect(report.commands.length).toBe(0);
-    // 相机轨迹逐帧重现（连续缩放的核心比对项）
-    expect(Math.abs(report.finalDistancePct - 100)).toBeLessThan(0.5);
-    expect(report.finalCameraZoomPercent!).toBeCloseTo(100, 1);
+    // 相机轨迹逐帧重现（连续缩放的核心比对项；限幅语义下终点 = 回撤一档 ≈91%）
+    expect(Math.abs(10000 / report.finalDistancePct - pcts[pcts.length - 1])).toBeLessThan(0.5);
+    expect(report.finalCameraZoomPercent!).toBeCloseTo(pcts[pcts.length - 1], 1);
     expect(report.stats.handStateMismatchFrames).toBe(0);
     expect(report.stats.measurementMismatchFrames).toBe(0);
     expect(report.stats.poseMismatchFrames).toBe(0);

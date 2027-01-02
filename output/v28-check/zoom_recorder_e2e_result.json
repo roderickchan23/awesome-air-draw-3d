@@ -42,7 +42,7 @@
       "expect": "RECORDING & frames>5 & Marks: 1",
       "actual": {
         "status": "Status: RECORDING",
-        "elapsed": "Elapsed: 00:07",
+        "elapsed": "Elapsed: 00:08",
         "frames": "Captured frames: 0008",
         "marks": "Marks: 1  Events: 0  Commands: 0"
       },
@@ -51,13 +51,13 @@
     {
       "name": "STOP 后不再采集",
       "expect": "帧数不变",
-      "actual": "Captured frames: 0009 -> Captured frames: 0009",
+      "actual": "Captured frames: 0008 -> Captured frames: 0008",
       "pass": true
     },
     {
       "name": "导出 JSON 下载落盘",
       "expect": "zoom-session-*.json",
-      "actual": "zoom-session-20270102-172930.json",
+      "actual": "zoom-session-20270102-202414.json",
       "pass": true
     },
     {
@@ -65,9 +65,9 @@
       "expect": "schemaVersion=2 且 frames>5",
       "actual": {
         "schemaVersion": 2,
-        "frames": 9,
+        "frames": 8,
         "metaSchema": 2,
-        "fps": 0.962880939771797
+        "fps": 0.8007595776565198
       },
       "pass": true
     },
@@ -75,7 +75,7 @@
       "name": "帧记录字段完备（时间戳 / dt / 双手 / 姿态 / 相位 / 相机）",
       "expect": "必需字段存在",
       "actual": {
-        "ts": 29222,
+        "ts": 3337.2,
         "dt": 100,
         "hands": 2,
         "pose": "INACTIVE",
@@ -98,19 +98,19 @@
     },
     {
       "name": "导出 CSV 下载落盘且一帧一行",
-      "expect": "10 行",
+      "expect": "9 行",
       "actual": {
-        "lines": 10,
+        "lines": 9,
         "header": "frameIndex,timestampMs,deltaTimeMs,videoAspect,leftDetected,"
       },
       "pass": true
     },
     {
       "name": "加载 JSON 创建回放引擎",
-      "expect": "loaded & total=9",
+      "expect": "loaded & total=8",
       "actual": {
         "loaded": true,
-        "total": 9,
+        "total": 8,
         "finished": false
       },
       "pass": true
@@ -127,8 +127,8 @@
       "actual": {
         "finished": true,
         "match": true,
-        "processed": 9,
-        "total": 9,
+        "processed": 8,
+        "total": 8,
         "mismatches": [],
         "events": 0,
         "recEvents": 0,
@@ -160,8 +160,8 @@
     }
   ],
   "downloads": [
-    "zoom-session-20270102-172930.csv",
-    "zoom-session-20270102-172930.json"
+    "zoom-session-20270102-202414.csv",
+    "zoom-session-20270102-202414.json"
   ],
   "exceptions": [],
   "consoleErrors": [],

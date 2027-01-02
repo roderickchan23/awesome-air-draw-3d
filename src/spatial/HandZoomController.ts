@@ -48,7 +48,8 @@ export interface HandZoomConfig {
   openMinExtended: number;
   /** 手部置信度低于该值不参与手势。 */
   minConfidence: number;
-  /** 缩放灵敏度：targetPercent = entry × ratio^sensitivity。规格默认 1.0。 */
+  /** 缩放灵敏度：targetPercent = entry × ratio^sensitivity。V2.10.1 实机调参默认 0.6
+   *  （1.0 时「双手收拢」这类日常动作会一次吞掉 >50% 缩放，实机反馈太灵敏）。 */
   sensitivity: number;
   /** 掌心距离低通的时间归一化系数（60fps 基准 alpha）。规格建议 0.15–0.25，默认 0.30。 */
   smoothingAlpha: number;
@@ -60,6 +61,14 @@ export interface HandZoomConfig {
   lostExitSec: number;
   /** 激活时的最小双手间距（掌宽倍数）——防止双手重叠时基线退化。默认 0.6。 */
   minSeparationPw: number;
+  /** V2.10.1：缩放模式中双手的最近合法间距（掌宽倍数）——收拢/重叠不是合法缩放姿态，
+   *  低于该值视为无效帧（走退出容差）。默认 0.5。 */
+  minActiveSeparationPw: number;
+  /** V2.10.1：单次手势（一次激活到退出）允许的最大缩放幅度（0.30 = entry ±30%）。
+   *  到顶后暂停响应；手停 ≥ rearmSec 自动重整基线可继续。实机反馈「太灵敏」的主防护。默认 0.30。 */
+  perGestureMaxDelta: number;
+  /** V2.10.1：幅度到顶后的重整基线所需静止时长（秒）。默认 0.35。 */
+  rearmSec: number;
   /** 相机距离下限 = 基准距离 × minFactor（由 overlay 应用层夹紧）。 */
   minFactor: number;
   /** 相机距离上限 = 基准距离 × maxFactor。 */
@@ -70,12 +79,15 @@ export const DEFAULT_HAND_ZOOM_CONFIG: HandZoomConfig = {
   openFingerRatio: 1.12,
   openMinExtended: 4,
   minConfidence: 0.5,
-  sensitivity: 1.0,
+  sensitivity: 0.6,
   smoothingAlpha: 0.30,
   deadZoneRatio: 0.02,
   confirmSec: 0.08,
   lostExitSec: 0.18,
   minSeparationPw: 0.6,
+  minActiveSeparationPw: 0.5,
+  perGestureMaxDelta: 0.30,
+  rearmSec: 0.35,
   minFactor: 0.35,
   maxFactor: 2.2
 };
@@ -159,7 +171,7 @@ export interface HandZoomUpdateResult {
   animating: boolean;
   /** 本帧是否复位了状态机（手丢失 / 不都张开超时 / 轴拖动 / 几何不可信）。 */
   justReset: boolean;
-  resetReason?: 'hand-lost' | 'unstable' | 'axis-drag' | 'not-open';
+  resetReason?: 'hand-lost' | 'unstable' | 'axis-drag' | 'not-open' | 'too-close';
   /** 恒为 0（连续模型无离散事件；保留供会话 schema 兼容）。 */
   gestureEventCount: number;
   /** 恒为 0（连续模型无离散命令；保留供会话 schema 兼容）。 */
@@ -253,6 +265,9 @@ export class HandZoomController {
   private smoothSep: number | null = null;
   /** ACTIVE 起始时间（秒）；用于 motionMs。 */
   private activeStartSec = 0;
+  /** V2.10.1：原始间距的静止锚点（掌宽单位）与连续静止时长（秒）。 */
+  private anchorRaw = 0;
+  private stillSec = 0;
   // 质量门控状态
   private lastPalmCenterL: { x: number; y: number } | null = null;
   private lastPalmCenterR: { x: number; y: number } | null = null;
@@ -347,6 +362,10 @@ export class HandZoomController {
     zoomCommandCount: number;
     lastProcessedSequenceId: number;
     transitionSeq: number;
+    perGestureMaxDelta: number;
+    rearmSec: number;
+    minActiveSeparationPw: number;
+    stillMs: number;
   } {
     return {
       pose: this.state,
@@ -378,7 +397,11 @@ export class HandZoomController {
       gestureEventCount: 0,
       zoomCommandCount: 0,
       lastProcessedSequenceId: 0,
-      transitionSeq: this.activations
+      transitionSeq: this.activations,
+      perGestureMaxDelta: this.cfg.perGestureMaxDelta,
+      rearmSec: this.cfg.rearmSec,
+      minActiveSeparationPw: this.cfg.minActiveSeparationPw,
+      stillMs: Math.round(this.stillSec * 1000)
     };
   }
 
@@ -407,7 +430,7 @@ export class HandZoomController {
      * 满 lostExitSec 才退出并清空基线（容差期内保持 ACTIVE、不产生缩放输入）。
      * 立即退出的唯一例外是抓轴拖动（轴优先，见 axisDragActive 分支）。
      */
-    const invalidate = (reason: 'hand-lost' | 'unstable' | 'not-open'): HandZoomUpdateResult => {
+    const invalidate = (reason: 'hand-lost' | 'unstable' | 'not-open' | 'too-close'): HandZoomUpdateResult => {
       this.confirmSec = 0;
       this.lastBothOpen = false;
       if (this.state === 'ACTIVE') {
@@ -421,6 +444,8 @@ export class HandZoomController {
           this.entryPercent = 100;
           this.smoothSep = null;
           this.activeStartSec = 0;
+          this.anchorRaw = 0;
+          this.stillSec = 0;
           this.lastPalmCenterL = null;
           this.lastPalmCenterR = null;
           this.lastMotionMs = 0;
@@ -457,6 +482,8 @@ export class HandZoomController {
       this.entryPercent = 100;
       this.smoothSep = null;
       this.activeStartSec = 0;
+      this.anchorRaw = 0;
+      this.stillSec = 0;
       this.lastPalmCenterL = null;
       this.lastPalmCenterR = null;
       this.lastBothOpen = false;
@@ -565,6 +592,8 @@ export class HandZoomController {
         Number.isFinite(input.cameraZoomPercent) && input.cameraZoomPercent > 0 ? input.cameraZoomPercent : 100;
       this.smoothSep = sepPw; // 从原始值起步（首帧 ratio = 1）
       this.activeStartSec = t;
+      this.anchorRaw = sepPw;
+      this.stillSec = 0;
       this.lastMotionMs = 0;
       this.lastZoomPercent = this.entryPercent;
       this.lastZoomFactor = 1;
@@ -576,6 +605,12 @@ export class HandZoomController {
     }
 
     // —— ACTIVE：连续距离比控制 ——
+    // V2.10.1：双手收拢/重叠（< minActiveSeparationPw）不是合法缩放姿态 → 视为无效帧
+    // （走退出容差），防止「双手收在一起」把相机一路打到夹紧下限（实机反馈太灵敏的主因）。
+    if (sepPw < this.cfg.minActiveSeparationPw) {
+      this.lastReject = `too-close(sep=${sepPw.toFixed(2)}pw)`;
+      return invalidate('too-close');
+    }
     this.activeStartSec = this.activeStartSec || t;
     const alpha = 1 - Math.pow(1 - this.cfg.smoothingAlpha, dt * 60);
     this.smoothSep = (this.smoothSep ?? sepPw) + alpha * (sepPw - (this.smoothSep ?? sepPw));
@@ -585,7 +620,26 @@ export class HandZoomController {
     const minPercent = 100 / this.cfg.maxFactor;
     const maxPercent = 100 / this.cfg.minFactor;
     const entry = this.entryPercent > 0 ? this.entryPercent : 100;
-    const target = Math.min(maxPercent, Math.max(minPercent, entry * Math.pow(ratio, this.cfg.sensitivity)));
+    // V2.10.1：单次手势幅度上限——目标百分比限制在 entry ± perGestureMaxDelta 内，
+    // 防止一次连续动作（如双手大幅收拢）吞掉远超预期的缩放量。
+    const lo = Math.max(minPercent, entry * (1 - this.cfg.perGestureMaxDelta));
+    const hi = Math.min(maxPercent, entry * (1 + this.cfg.perGestureMaxDelta));
+    let target = Math.min(hi, Math.max(lo, entry * Math.pow(ratio, this.cfg.sensitivity)));
+    // 静止检测 + 到顶重整基线：手在锚点附近停 ≥ rearmSec → 以当前值重新校准
+    // （entry = 当前百分比、initialSep = 当前平滑间距），可继续下一档缩放。
+    if (Math.abs(sepPw - this.anchorRaw) > this.cfg.deadZoneRatio * Math.max(this.anchorRaw, 1e-6)) {
+      this.anchorRaw = sepPw;
+      this.stillSec = 0;
+    } else {
+      this.stillSec += dt;
+    }
+    const capped = target <= lo + 1e-9 || target >= hi - 1e-9;
+    if (capped && this.stillSec >= this.cfg.rearmSec) {
+      this.entryPercent = target;
+      this.initialSep = Math.max(this.smoothSep, 1e-6);
+      this.anchorRaw = sepPw;
+      this.stillSec = 0;
+    }
     const curPercent =
       Number.isFinite(input.cameraZoomPercent) && input.cameraZoomPercent > 0 ? input.cameraZoomPercent : entry;
     // 逐帧距离乘子 = 当前实际百分比 ÷ 目标百分比（zoomFactor 语义 = 相机距离乘子，与

@@ -229,7 +229,7 @@ describe('V2.10 张开手掌判定与掌心几何', () => {
     const a = mk(ctlA, 1);
     const b = mk(ctlB, s);
     expect(Math.abs(a - b)).toBeLessThan(2.0); // 掌宽归一化 → 几乎一致（允许浮点/门控差异）
-    expect(a).toBeGreaterThan(150);
+    expect(a).toBeGreaterThan(125); // ratio 2 × sens 0.6 ≈ 152% → 单次手势上限 130%
   });
 
   it('4. 极小投影手（掌宽 < 0.015）质量门控拒绝', () => {
@@ -308,7 +308,7 @@ describe('V2.10 激活确认、退出容差与基线校准', () => {
       ...holdBoth(PULLED_L, PULLED_R, 400),
       ...holdBoth(PULLED_L, PULLED_R, 400, F60, { rightKind: 'fist' })
     ]);
-    expect(r1.pct).toBeGreaterThan(180);
+    expect(r1.pct).toBeGreaterThan(125); // ratio 2 × sens 0.6 → 单次上限 130
     expect(r1.last.pose).toBe('INACTIVE');
     // 第二段：双手在 PULLED 重新张开 → 新基线（initialSep = 2.22pw，entry = 当前 pct）
     const r2 = drive(ctl, [
@@ -346,9 +346,9 @@ describe('V2.10 连续距离缩放：方向、死区、平滑与夹紧', () => {
     ]);
     expect(r.last.pose).toBe('ACTIVE');
     expect(r.framesWithZoom).toBeGreaterThan(20);
-    // 距离比 2.222/1.111 = 2.0（sensitivity 1.0）→ 收敛 ≈200%
-    expect(r.pct).toBeGreaterThan(185);
-    expect(r.pct).toBeLessThan(210);
+    // 距离比 2.0 × sensitivity 0.6 ≈ 152% → 单次手势上限 130%（V2.10.1 防太灵敏）
+    expect(r.pct).toBeGreaterThan(128);
+    expect(r.pct).toBeLessThan(131);
   });
 
   it('12. 场景 2：双手张开向内压 → 缩小（percent 下降）', () => {
@@ -358,9 +358,9 @@ describe('V2.10 连续距离缩放：方向、死区、平滑与夹紧', () => {
       ...moveBoth(PULLED_L, PULLED_R, INNER_L, INNER_R, 1200),
       ...holdBoth(INNER_L, INNER_R, 600)
     ]);
-    // 距离比 0.667/2.222 ≈ 0.3 → 收敛 ≈30%（夹紧下限 45.45%）
-    expect(r.pct).toBeLessThan(60);
-    expect(r.pct).toBeGreaterThanOrEqual(100 / CAMERA_MAX_FACTOR - 1e-6);
+    // 距离比 0.3 × sens 0.6 ≈ 48.5% → 单次手势下限 entry×0.7 = 70%（V2.10.1）
+    expect(r.pct).toBeGreaterThan(69);
+    expect(r.pct).toBeLessThan(71);
   });
 
   it('13. 场景 5：双手保持静止 → factor 恒 1、percent 不变', () => {
@@ -398,23 +398,27 @@ describe('V2.10 连续距离缩放：方向、死区、平滑与夹紧', () => {
 
   it('16. 夹紧与自纠正：持续拉大到上限 / 压到下限，percent 停在 [100/maxFactor, 100/minFactor]', () => {
     const ctl = new HandZoomController();
+    // V2.10.1：大幅拉到几乎出画 → 单次手势上限 130%（相机夹紧 285.7% 之前生效）
     const rOut = drive(ctl, [
       ...holdBoth(CENTER_L, CENTER_R, 250),
       ...moveBoth(CENTER_L, CENTER_R, 0.05, 0.95, 1500),
       ...holdBoth(0.05, 0.95, 800)
     ]);
-    expect(rOut.pct).toBeLessThanOrEqual(100 / CAMERA_MIN_FACTOR + 1e-6);
+    expect(rOut.pct).toBeGreaterThan(128);
+    expect(rOut.pct).toBeLessThan(131);
     const ctl2 = new HandZoomController();
+    // 大幅收拢（近重叠，未触发 minActiveSeparation 0.5pw 的 0.62pw）→ 下限 70%
     const rIn = drive(ctl2, [
       ...holdBoth(PULLED_L, PULLED_R, 250),
-      ...moveBoth(PULLED_L, PULLED_R, 0.57, 0.59, 1500),
-      ...holdBoth(0.57, 0.59, 800)
+      ...moveBoth(PULLED_L, PULLED_R, 0.472, 0.528, 1500),
+      ...holdBoth(0.472, 0.528, 800)
     ]);
-    expect(rIn.pct).toBeGreaterThanOrEqual(100 / CAMERA_MAX_FACTOR - 1e-6);
+    expect(rIn.pct).toBeGreaterThan(69);
+    expect(rIn.pct).toBeLessThan(71);
   });
 
-  it('17. 灵敏度：sensitivity=2 时同一动作的 percent = entry × ratio²', () => {
-    const ctl = new HandZoomController({ sensitivity: 2 });
+  it('17. 灵敏度：sensitivity=2、放开幅度上限时 percent = entry × ratio²（夹紧于相机上限）', () => {
+    const ctl = new HandZoomController({ sensitivity: 2, perGestureMaxDelta: 10 });
     const r = drive(ctl, [
       ...holdBoth(CENTER_L, CENTER_R, 250),
       ...moveBoth(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
@@ -438,7 +442,7 @@ describe('V2.10 连续距离缩放：方向、死区、平滑与夹紧', () => {
     const a = run(60);
     const b = run(30);
     expect(Math.abs(a - b)).toBeLessThan(2);
-    expect(a).toBeGreaterThan(150);
+    expect(a).toBeGreaterThan(125); // ratio 2 × 0.6 → 上限 130
   });
 
   it('19. 双手交叉（左右互换位置）→ 分段作废后按新顺序继续，不崩溃不误判方向', () => {
@@ -695,8 +699,8 @@ describe('V2.10 真实 V2Controller 集成（双手距离缩放）', () => {
       ...seqHold(PULLED_L, PULLED_R, 600)
     ], t1);
     expect(rig.overlay.zoomCalls.length).toBeGreaterThan(20);
-    expect(rig.overlay.simCameraDistance).toBeLessThan(CAM_DIST * 0.65); // 明显放大
-    expect(rig.overlay.cameraZoomPercent).toBeGreaterThan(150);
+    expect(rig.overlay.simCameraDistance).toBeLessThan(CAM_DIST * 0.78); // 明显放大（单次上限 130% → 0.769×）
+    expect(rig.overlay.cameraZoomPercent).toBeGreaterThan(128);
     const before = rig.overlay.zoomCalls.length;
     runOpen(rig, seqHold(PULLED_L, PULLED_R, 10000), t2);
     expect(rig.overlay.zoomCalls.length).toBe(before); // 静止 → 相机不动
@@ -850,8 +854,11 @@ describe('V2.10 真实 V2Controller 集成（双手距离缩放）', () => {
     expect(res.grabbedAxis).toBe('x'); // 已抓取拖动不受 grabSuppressed 影响
   });
 
-  it('26. 场景 1+2（集成）：拉开 → 放大、压回 → 缩小，相机精确回到基准；静止段 0 额外缩放', async () => {
+  it('26. 场景 1+2（集成，放开限幅）：拉开 → 放大、压回 → 缩小，相机精确回到基准；静止段 0 额外缩放', async () => {
     const rig = await makeReadyRig();
+    // 关闭单次手势限幅 → 验证连续距离模型的往返可逆数学
+    (rig.controller as unknown as { handZoom: { configure(c: Record<string, number>): void } }).handZoom
+      .configure({ perGestureMaxDelta: 10 });
     const t = runOpen(rig, [
       ...seqHold(CENTER_L, CENTER_R, 300),
       ...seqMove(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
@@ -863,6 +870,30 @@ describe('V2.10 真实 V2Controller 集成（双手距离缩放）', () => {
     expect(Math.abs(rig.overlay.simCameraDistance - CAM_DIST)).toBeLessThan(3);
     const before = rig.overlay.zoomCalls.length;
     runOpen(rig, seqHold(CENTER_L, CENTER_R, 10000), t);
+    expect(rig.overlay.zoomCalls.length).toBe(before);
+  });
+
+  it('27. V2.10.1 防太灵敏（集成）：拉开被限制在 +30%；停顿重整基线后压回只能再动 -30%（路径依赖的一档语义）', async () => {
+    const rig = await makeReadyRig();
+    runOpen(rig, [
+      ...seqHold(CENTER_L, CENTER_R, 300),
+      ...seqMove(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 900), // 大幅快速拉开 → 撞单次上限
+      ...seqHold(PULLED_L, PULLED_R, 600)                       // 停顿 → 重整基线 @130%
+    ], 1000);
+    const pctAfterPull = rig.overlay.cameraZoomPercent;
+    expect(pctAfterPull).toBeGreaterThan(128);
+    expect(pctAfterPull).toBeLessThan(131);
+    // 压回原位（ratio ≈0.5 相对新基线 → 130×0.5^0.6 ≈ 85.8，被该手势下限 130×0.7=91 拦住）
+    runOpen(rig, [
+      ...seqMove(PULLED_L, PULLED_R, CENTER_L, CENTER_R, 1200),
+      ...seqHold(CENTER_L, CENTER_R, 600)
+    ], 5000);
+    const pctBack = rig.overlay.cameraZoomPercent;
+    expect(pctBack).toBeGreaterThan(90);
+    expect(pctBack).toBeLessThan(92);
+    // 静止段：不再额外缩放
+    const before = rig.overlay.zoomCalls.length;
+    runOpen(rig, seqHold(CENTER_L, CENTER_R, 3000), 8000);
     expect(rig.overlay.zoomCalls.length).toBe(before);
   });
 });

@@ -1263,11 +1263,12 @@ export class V2Controller {
       // V2.4.3：背景淡化 0~80% → 遮罩不透明度 0~0.8（纯视觉层，不影响推理输入）。
       this.overlay?.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
     }
-    if (key === 'handZoomSensitivity' || key === 'handZoomSmoothing' || key === 'handZoomDeadZonePct') {
-      // V2.10：双手距离缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
+    if (key === 'handZoomSensitivity' || key === 'handZoomSmoothing' || key === 'handZoomDeadZonePct' ||
+        key === 'handZoomMaxGesturePct') {
+      // V2.10/10.1：双手距离缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
       const s = this.spatialSettings;
       const sensitivity = Number.isFinite(s.handZoomSensitivity)
-        ? Math.min(3, Math.max(0.2, s.handZoomSensitivity)) : 1.0;
+        ? Math.min(3, Math.max(0.2, s.handZoomSensitivity)) : 0.6;
       s.handZoomSensitivity = sensitivity;
       const smoothing = Number.isFinite(s.handZoomSmoothing)
         ? Math.min(0.8, Math.max(0.05, s.handZoomSmoothing)) : 0.30;
@@ -1275,10 +1276,14 @@ export class V2Controller {
       const deadZonePct = Number.isFinite(s.handZoomDeadZonePct)
         ? Math.min(10, Math.max(0, s.handZoomDeadZonePct)) : 2;
       s.handZoomDeadZonePct = deadZonePct;
+      const maxGesturePct = Number.isFinite(s.handZoomMaxGesturePct)
+        ? Math.min(100, Math.max(10, s.handZoomMaxGesturePct)) : 30;
+      s.handZoomMaxGesturePct = maxGesturePct;
       this.handZoom.configure({
         sensitivity,
         smoothingAlpha: smoothing,
-        deadZoneRatio: deadZonePct / 100
+        deadZoneRatio: deadZonePct / 100,
+        perGestureMaxDelta: maxGesturePct / 100
       });
     }
     if (key === 'handZoomEnabled') {

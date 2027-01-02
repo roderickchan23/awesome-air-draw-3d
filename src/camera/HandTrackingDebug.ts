@@ -97,6 +97,10 @@ export interface HandTrackingDebug {
     sensitivity?: number;
     smoothingAlpha?: number;
     deadZoneRatio?: number;
+    perGestureMaxDelta?: number;
+    rearmSec?: number;
+    minActiveSeparationPw?: number;
+    stillMs?: number;
     step?: number;
     videoAspect: number;
     /** V2.5.1 防重复执行 + 相机/坐标系变换诊断（可选：替身测试环境可缺省）。 */
@@ -179,7 +183,9 @@ export function formatHandTrackingDebug(d: HandTrackingDebug): string {
     lines.push(
       `  thresholds: open fingerRatio>=${z.openFingerRatio ?? '-'} extCount>=${z.openMinExtended ?? '-'} ` +
       `sensitivity=${z.sensitivity ?? '-'} smoothing=${z.smoothingAlpha ?? '-'} ` +
-      `deadZone=${z.deadZoneRatio !== undefined ? Math.round(z.deadZoneRatio * 100) + '%' : '-'}`
+      `deadZone=${z.deadZoneRatio !== undefined ? Math.round(z.deadZoneRatio * 100) + '%' : '-'} ` +
+      `maxGesture=±${z.perGestureMaxDelta !== undefined ? Math.round(z.perGestureMaxDelta * 100) + '%' : '-'} ` +
+      `minSep=${z.minActiveSeparationPw ?? '-'}pw`
     );
     lines.push(
       `  left pinch d=${pd} (raw=${z.rawPinchDistance.toFixed(3)}; diagnostic only) ` +
