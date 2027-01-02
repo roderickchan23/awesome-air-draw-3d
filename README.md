@@ -1,4 +1,4 @@
-# AirDraw 3D — 双手空间绘画与三维实体建模（V2.4.5）
+# AirDraw 3D — 双手空间绘画与三维实体建模（V2.10.0）
 
 基于手势识别的浏览器端空间绘画与三维实体生成工具。左手抓取坐标轴在三维空间中旋转坐标系，右手捏合在空间中绘制具有近似深度的三维轨迹；2D 平面模式可锁定当前坐标系 XY 平面绘制闭合轮廓并自动拉伸成实体。所有识别、几何建模与导出均在本地浏览器完成，无后端、无登录、无付费 API，摄像头画面不上传。
 
@@ -41,6 +41,7 @@ npm test        # node:test + tsx 单元测试
 - **iPad / Safari 兼容（V2.4.4）**：推理与坐标映射使用空间画布页中**可见**的视频元素——iOS Safari 不解码 `display:none` 视频的已知限制已规避；`?debugHands=1` 诊断面板会显示 `Inference video` 解码状态行。需要支持 WASM SIMD 的系统（iPadOS 16.4+）。
 - **清空全部笔画（V2.4.3）**：左侧工具栏「历史」区的红色按钮，一键移除全部已完成 3D 笔画、2D 平面轮廓、进行中的笔画与预览（含选中态）；**一次可撤销操作**——撤销恢复清空前的全部笔画与轮廓，重做再次清空。不会停止相机 / 重置追踪 / 复位坐标系，也**不删除「三维模型」页已生成的模型**（仅断开笔画→模型映射，模型保留可继续导出）。没有可清空内容时按钮禁用。
 - **手部追踪诊断面板（V2.4.3）**：URL 加 `?debugHands=1` 时，视口左上角显示小型诊断面板（原始检测数 / 标签与置信度 / 身份覆盖原因 / 捏合距离与掌宽尺度 / 抓轴状态机与最近释放原因），仅在状态变化时输出 console；默认关闭、不含任何图像数据。
+- **缩放会话记录 / 回放（V2.8）**：URL 加 `?debugHands=1&recordZoom=1` 时，空间画布右下角出现 **ZOOM SESSION RECORDER / REPLAY** 面板（可折叠）。点 **START** 后逐推理帧记录手部关键点元数据（21 归一化点 / 置信度 / 掌宽 / 缩放诊断数值，不含图像音频）；**STOP** 后可 **EXPORT JSON / CSV** 本地下载（`zoom-session-YYYYMMDD-HHMMSS.*`，`schemaVersion: 1`）；也可加载导出的 JSON 按**原始时间戳**沿生产管线（`BimanualGestureManager` + `HandZoomController`）回放（0.5x/1x/2x、暂停、单帧）并与录制逐帧比对输出 MATCH / MISMATCH。可标记「误触发 / 漏识别」。默认 URL 不创建面板、不记录。详见 [`docs/ZOOM-SESSION-RECORDING-GUIDE.md`](./docs/ZOOM-SESSION-RECORDING-GUIDE.md)。
 
 ### 2.2 左手：抓轴旋转坐标系（立体虚拟球模型）
 
@@ -48,7 +49,7 @@ npm test        # node:test + tsx 单元测试
 2. 捏合即抓取：以坐标原点屏幕投影为球心、`R = max(捏合点到原点屏幕距离, 45 px)` 建虚拟球，捏合点映射到球面 `normalize(2R·dx, −2R·dy, R² − r²)`。
 3. 拖动时手指在屏幕任意方向移动 → 球面方向随之改变 → 三轴像被握住一样**立体转动**（Y / Z 轴可扳向/扳离镜头，不再只在屏幕平面内绕圈）；单帧限速 35°、死区 0.15°、抓取帧不跳变；原点锁定、三轴保持正交。
 4. 松开即提交为一条可撤销的旋转命令，已画笔画、模型与 2D 草图平面一起跟随；「坐标系归中」可复位。
-5. **左手双指捏合缩放（V2.6 / V2.7）**：**捏合后再慢速张开 = 放大一次（20%）；慢速捏合 = 缩小一次（÷0.8 可精确还原）**——快速捏合只是准备动作不缩放（快速捏合后慢慢张开 → 只识别为放大）；保持不动则相机绝不移动。V2.7 防误触：相位时长按**原始间距**计时（无滤波滞后放大）+ 慢速阈值 **400ms** + 到达终点后**驻留确认 200ms**（手在终点稳住才触发，自然扫过不停留不触发）。拇指+食指归一化间距与抓轴捏合同口径；碰到坐标轴优先抓轴（轴区内捏合不缩放）；抓轴释放后的张开不放大。慢速阈值/驻留确认/步长等「空间设置·高级」可调；一步一次 250ms 平滑动画，跨设备画幅无关。
+5. **双手距离缩放（V2.10）**：**双手同时张开手掌 → 连续缩放模式：向外拉开 = 放大、向内压 = 缩小**（如手机双指缩放的双手版；掌心距 = landmark [0,5,9,13,17] 均值间距，掌宽归一）。激活需双手张开持续 ≈0.08s；任一手捏合/握拳/离开 ≈0.18s 后退出并重新校准基线。死区 2% + 距离平滑 + 灵敏度（默认 1.0）可调（「空间设置·高级」）；缩放范围与相机安全域一致（45%–286%）。缩放期间**自动抑制右手绘画**；右手捏合绘画、左手捏合抓轴时双手并非都张开 → 天然不触发；抓轴优先不变。缩放只改相机（dolly），已画笔迹 / 坐标系 / STL 几何分毫不动（有逐点不变量测试）。
 5. **跟踪中断保护（V2.3.4）**：左手关键点短暂丢失（仍在 350ms 宽限期内）时，**不会**立刻松手——已抓住的轴与已产生的旋转都会保留，旋转被冻结（画面不跳动）；同一只手重新出现后以新的捏合点重置拖动参考（无跳变）并继续跟手；只有宽限期到期或用户真正松开捏合才释放。
 6. **连续旋转下的身份与捏合稳定（V2.4.3）**：
    - **身份连续性**：手掌转到侧立 / 手背朝镜头时 MediaPipe 的左右手标签可能瞬时翻转且置信度骤降。单手场景引入「角色连续性 + 置信度滞回」——低置信度翻转沿用上一帧角色；高置信度但冲突的标签需连续 4 帧确认才接受真正的身份变化；位置明显跳到另一角色轨迹（真换手 / 交叉）时立即接受。**不永久锁定角色**。
@@ -128,13 +129,18 @@ npm test        # node:test + tsx 单元测试
 
 ---
 
-## 4. 测试报告（2026-12-31，Windows 11 / Chrome）
+## 4. 测试报告（2027-01-02，Windows 11 / Chrome）
 
 | 测试项目 | 状态 | 证据 |
 |---|---|---|
 | `npx tsc --noEmit` | **PASS** | 0 错误 |
 | `npm run build` | **PASS** | `tsc --noEmit` + `vite build`，90 modules |
-| `npm test` | **PASS** | **245 / 245**（56 suites；捏合缩放 34 项：状态/度量、速度判别手势、折返取消与噪声、V2.7 防误触（原始计时/慢速阈值/终点驻留）、相机数学与动画、轴优先、真实控制器集成、全真实管线） |
+| `npm test` | **PASS** | **257 / 257**（57 suites；V2.10 双手距离缩放：规格 8 场景 / 激活确认与退出容差 / 死区·平滑·夹紧·灵敏度 / 帧率无关 / 基线重校准 / 缩放期间抑制绘画 / 笔迹世界坐标逐点不变 / 边界盒不变量 / 会话记录与回放 MATCH） |
+| 缩放会话记录器浏览器 E2E（V2.8） | **PASS** | `output/v28-check/zoom_recorder_e2e.mjs` 17 项全 PASS：默认 URL 无面板、`recordZoom=1` 面板、START/STOP/标记、JSON/CSV 真实下载落盘（schemaVersion=1，一帧一行）、页面内加载 JSON 回放 MATCH、0 JS 异常 / 0 console error |
+| 版本标签统一（V2.10） | **PASS** | 单一来源 `src/version.ts`（`APP_VERSION = '2.10.0'`）→ UI 徽标 `v2.10.0`；`index.html` 静态回退同步 |
+| 真实桌面会话审计（Session 001，V2.10 复算） | **CONDITIONALLY VERIFIED** | 新模型 10 次激活全部落在自然双手张开时段（6–7s / 9.8–15.3s / 17.6–19.5s / 24.4–25.7s / 41.5–43.1s）；捏合/绘画/拖轴时段零缩放。张开期的无意移动会连续缩放（模型固有行为，如手机双指缩放） |
+| 双手距离缩放实机手感 | **NOT TESTED** | 灵敏度 / 死区 / 平滑的实机调参待用户验证；建议先以默认参数试用，再在「空间设置·高级」微调 |
+| 真实桌面摄像头验收数据集（≥5 次/条件 × 近/中/远/朝向 + ≥60s 自然交互 + 静态 10s） | **NOT TESTED** | 暂无多场景标注会话；需按 `docs/ZOOM-SESSION-RECORDING-GUIDE.md` 采集后复算识别率/误触率 |
 | 手部身份连续性（V2.4.3） | **PASS** | 真实 `HandIdentityManager`：LEFT .95→.82→Right .42→Right .48→Left .81 全程保持 LEFT（低置信度翻转沿用原角色）；高置信度连续 4 帧冲突才接受真实换手；远处新手立即接受；双手交叉无持久互换 |
 | 捏合旋转稳定性（V2.4.3） | **PASS** | 真实 `GestureDetector`：掌宽骤减 60% 且捏合距离不变 → 30 帧 0 误释放；手真正远离 2 秒后正常释放；调试字段暴露原始比例与使用尺度 |
 | 抓取状态机（V2.4.3） | **PASS** | 真实 `AxisGrabController` + 真实 `V2Controller.tick()`：抓取后指尖移出原轴区域不释放；关键点消失 → FROZEN；恢复 → 重定位基准无跳变；超时 → `tracking-lost-timeout` 安全释放；30 帧连续旋转抓取 0 中断 |
@@ -185,16 +191,19 @@ CDP 端到端实测（fake camera，`output/v23_2-screens/`，0 JS 异常 / 0 co
 
 ## 6. 版本与变更记录
 
-完整变更历史见 [`CHANGELOG.md`](./CHANGELOG.md)（V2.1 → V2.4.3）；每个版本的详细交付报告见仓库根目录 `V2.*.md`。
+完整变更历史见 [`CHANGELOG.md`](./CHANGELOG.md)（V2.1 → V2.8）；每个版本的详细交付报告见仓库根目录 `V2.*.md`；缩放会话记录与回放操作指南见 [`docs/ZOOM-SESSION-RECORDING-GUIDE.md`](./docs/ZOOM-SESSION-RECORDING-GUIDE.md)。
+
+> 版本号说明：用户可见版本以 `src/version.ts`（`APP_VERSION`）为单一权威来源，`index.html` 中的 `brand-sub` 仅作无脚本回退；`package.json` 的 `version` 是 npm 包元数据，不代表 UI 发布版本。
 
 ### GitHub Pages 部署
 
 - 在线地址：<https://roderickchan23.github.io/awesome-air-draw-3d/>
-- 发布来源：GitHub Actions（`.github/workflows/pages.yml`），默认分支 `main` 推送或手动触发 `Run workflow` 时执行 `npm ci` → `npm test` → `npm run build` → 上传 `dist` 并部署。
+- 发布来源：GitHub Actions（`.github/workflows/pages.yml`），默认分支 `main` 推送或手动触发 `Run workflow` 时执行 `npm ci` → `npm test` → `npm run build` → 上传 `dist` 并部署。V2.8 起工作流动作升级到 node24 运行时主版本（`checkout@v7` / `setup-node@v7` / `configure-pages@v6` / `upload-pages-artifact@v5` / `deploy-pages@v5`），项目构建 Node 设为 `'22'`（与已验证的 22.23.4 一致）。
 - Vite `base` 已设为 `/awesome-air-draw-3d/`；MediaPipe 模型与 WASM 位于 `public/` 并随 `dist/` 一起发布，运行时按 `document.baseURI` 解析，无需 CDN。
 
-## 7. Git 状态（交付时）
+## 7. Git 状态（V2.8 交付时）
 
-- Branch：`main`；Remote：`origin https://github.com/roderickchan23/awesome-air-draw-3d.git`
-- 远程最新：`69954c5 Update UI version to v2.4.2 and add live Pages verification`（线上 Pages 与 `main` 同步，push 自动部署）。
-- 当前工作区未提交（V2.4.3）：`src/camera/HandIdentityManager.ts`、`src/camera/GestureDetector.ts`、`src/camera/BimanualGestureManager.ts`、`src/camera/HandTrackingDebug.ts`（新增）、`src/spatial/AxisGrabController.ts`、`src/spatial/SpatialStrokeDocument.ts`、`src/ui/SpatialToolbar.ts`、`src/ui/SpatialSettingsPanel.ts`、`src/ui/CameraOverlayWorkspace.ts`、`src/styles/main.css`、`src/v2/V2Controller.ts`、`index.html`、`tests/V243TrackingAndUi.test.ts`（新增）、`tests/assertHelpers.ts`、`README.md`、`CHANGELOG.md`、`V2.4.3-连续追踪与绘制界面改进.md`、`output/v24_3-check/`。**未 commit / 未 push**（按任务要求）。
+- Branch：`main`；交付前本地 HEAD：`3d3496e V2.7`（工作区干净），`origin/main` 跟踪引用同为此提交。
+- 远程可达性：本环境执行 `git ls-remote origin main` 失败（`Empty reply from server`）→ 与 GitHub 远端的实时一致性 **NOT VERIFIED**；V2.7 之后未新增提交。
+- V2.8 改动位于工作区（**未 commit / 未 push**，按任务要求）：`src/diagnostics/ZoomSession.ts`、`src/diagnostics/ZoomSessionRecorder.ts`、`src/diagnostics/ZoomSessionReplay.ts`、`src/ui/ZoomSessionPanel.ts`（以上新增）；`src/spatial/HandZoomController.ts`、`src/v2/V2Controller.ts`、`src/camera/HandTrackingDebug.ts`、`src/styles/main.css`、`src/main.ts`、`src/version.ts`（新增）、`index.html`、`.github/workflows/pages.yml`、`tests/ZoomSession.test.ts`（新增）、`tests/GeometryInvariants.test.ts`（新增）、`docs/ZOOM-SESSION-RECORDING-GUIDE.md`（新增）、`README.md`、`CHANGELOG.md`、`V2.8-Desktop-Webcam-Reliability-Report.md`（新增）、`output/v28-check/`（E2E 脚本与结果）。
+- GitHub Pages 未重新部署：线上仍为 V2.7 构建；工作流新动作版本已按官方发布核实，但需推送后在 Actions 中首次运行验证（当前 **NOT TESTED**）。

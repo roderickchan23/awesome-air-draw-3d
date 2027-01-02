@@ -1,64 +1,65 @@
 import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 
 /**
- * V2.7 双指捏合缩放（pinch-spread，严格慢速 + 终点驻留确认）。
+ * V2.10 双手距离缩放（Two-Hand Open-Palm Distance Zoom，连续控制）。
  *
- * 手势度量：归一化拇指-食指间距（每帧原始值，不做低通）
- *   d = dist(拇指尖 4 ↔ 食指尖 8，画幅修正) ÷ 掌宽(dist(5,17)，画幅修正)
- * 与抓轴捏合（GestureDetector）同一口径：捏合起始阈值 0.28 对齐 pinchedEnter。
+ * 交互（触屏双指缩放的双手版）：
+ *   · 摄像头同时检测到两只手，且**两只手都处于张开状态**（Open Palm，不捏合）；
+ *   · 连续 confirmSec(0.08s) 双手张开 → 进入缩放模式，记录
+ *       initialSeparation（双手掌心距离，掌宽单位）与 entryZoomPercent（当前相机缩放百分比）；
+ *   · 缩放模式期间**连续**控制（不是一次性手势）：
+ *       targetPercent = entryZoomPercent × (currentSeparation ÷ initialSeparation)^sensitivity
+ *       双手向外拉开（距离增加）→ 放大；向内压（距离减少）→ 缩小；
+ *   · 任一只手握拳 / 捏合 / 离开画面 / 跟踪丢失 → 退出缩放模式（有 lostExitSec 容差防闪烁）；
+ *     下次重新张开双手时重新校准基线（不产生跳变）。
  *
- * 状态（滞后带，抑制阈值抖动）：
- *   d ≤ pinchedEnter(0.28) → PINCHED（捏合）   d ≥ spreadEnter(0.80) → SPREAD（张开）
- *   离开带：d > pinchedExit(0.40) 才开始「张开相位」；d < spreadExit(0.65) 才开始「收拢相位」。
+ * 稳定性机制（规格要求）：
+ *   · Activation Threshold：双手张开需持续 ≥ confirmSec 才激活；
+ *   · Gesture Exit：双手不都张开持续 ≥ lostExitSec 才退出；
+ *   · Smoothing：掌心距离做时间归一化低通（60fps 基准 α=smoothingAlpha 0.35）；
+ *   · Dead Zone：距离变化 < deadZoneRatio(2%) 不响应（手部自然抖动）；
+ *   · Scale Clamp：缩放百分比夹紧在相机距离安全范围
+ *       [100×minFactor? — 相机距离 ∈ [base×minFactor, base×maxFactor]
+ *        → zoomPercent ∈ [100/maxFactor, 100/minFactor]]，与 overlay 夹紧一致；
+ *   · Baseline Reset：每次重新进入缩放模式重新记录基线。
  *
- * V2.7 关键修正（实机反馈「太过灵敏，所有动作都识别到了」）：
- *   1) 相位时长用**原始 d** 的穿越时间测量。旧版用 EMA 低通后的 d 测时：实拍视频逐帧复算表明，
- *      真实 33–134ms 的自然快速穿越经滤波滞后被拉长到 200–900ms，几乎任何手指动作都被判「慢」。
- *   2) 慢速阈值默认 400ms（带内 0.40↔0.80 的穿越时间）。两段实拍视频全部自然动作的带内穿越中
- *      13/14 在 33–134ms，唯一的长穿越（366ms）终点驻留为 0 又被规则 3 拦截。
- *   3) 终点驻留确认（默认 200ms）：慢速相位到达对侧态后，必须在该姿态稳住 ≥ arrivalDwellSec
- *      才触发；自然动作扫过极端姿势时不会停留，因此不触发；有意的缩放会在终点停住。
- *   4) 快速相位（< slowPhaseSec）= 准备动作：立即切换状态、不触发、不要求驻留：
- *        · 快速先捏合（准备）→ 再慢慢张开 → 只识别为「放大」
- *        · 慢慢捏合 → 缩小；随后快速张开（准备）不触发放大 → 可连续慢速捏合连续缩小
- *        · 保持 PINCHED / SPREAD 不动 → 相机绝不移动
+ * 掌心（Palm Center）= landmark [0, 5, 9, 13, 17] 均值（手腕 + 四掌指关节，规格口径）。
+ * 张开手掌判定 = 5 组「指尖/指节到掌心距离比」（[8,6],[12,10],[16,14],[20,18],[4,3]）
+ * 中 ≥ openFingerRatio(1.12) 的数量 ≥ openMinExtended(4)——对手掌旋转鲁棒（不用指尖 Y 坐标）。
+ * 真实桌面会话 Session 001 验证：该方法识别出的双手张开区间与已知自然双手张开时段吻合；
+ * 拇指对 [4,3] 单独区分度弱（张开/捏合中位 1.09 vs 1.08），由「≥4/5」规则与
+ * GestureDetector 捏合标志兜底。
  *
- * 轴优先（碰到坐标轴 = 操作坐标轴）：
- *   - 抓轴拖动中（axisDragActive）或 捏合点正压在轴上且处于捏合（axisHover && pinching）→
- *     状态机复位，本段手势作废（不缩放）；抓轴释放后的张开只确立 SPREAD 基线，不会放大。
- *   - 收拢相位终点压在轴上 → 抑制缩小并复位（抓轴永远优先）。
+ * 与绘画 / 抓轴的冲突处理：
+ *   · 缩放模式要求双手都张开 → 右手捏合绘画、左手捏合抓轴时天然不参与；
+ *   · 缩放激活期间由 V2Controller 抑制右手绘画（防止 grace 窗口内误起笔）；
+ *   · 抓轴拖动中 → 状态机立即复位（轴优先）。
  *
- * 防重复执行（沿用 V2.5.1）：稳定转换唯一 sequenceId + acceptTransition 水位闸门 +
- *   动画激活期不启动新动画（命令丢弃，需新的完整慢速相位）；冷却为第三道防线。
- * 质量门控：非有限坐标 / 投影掌宽过小 / 掌心单帧跳变 / 手丢失陈旧帧 → 复位状态机。
+ * 缩放只改变相机（经由 overlay.zoomByFactor 的逐帧乘子，overlay 内部夹紧距离），
+ * 不修改任何已画笔迹 / 坐标系 / STL 几何——相机 dolly 只改观察视角（V2.5.1 已验证的架构）。
+ *
+ * 防重复执行字段（gestureEventCount 等）在连续模型下恒为 0（无离散事件），
+ * 保留字段以维持会话 schema（v1/v2）与回放比对兼容。
  */
 export interface HandZoomConfig {
-  /** 捏合判定：归一化捏合距离 ≤ 该值 → PINCHED（与抓轴捏合起始阈值同口径）。 */
-  pinchedEnter: number;
-  /** 离开捏合带的退出阈值（张开相位的运动起点）：d > 该值视为开始张开。 */
-  pinchedExit: number;
-  /** 张开判定：d ≥ 该值 → SPREAD。 */
-  spreadEnter: number;
-  /** 离开张开带的退出阈值（收拢相位的运动起点）：d < 该值视为开始收拢。 */
-  spreadExit: number;
-  /**
-   * 慢速相位阈值（秒）：相位带内（exit↔enter）穿越时长 ≥ 该值视为有意的缩放；
-   * < 该值为快速准备动作。按原始 d 计时，无滤波滞后。
-   */
-  slowPhaseSec: number;
-  /**
-   * 终点驻留确认（秒）：慢速相位到达对侧态后，必须在终点姿态保持 ≥ 该时长才触发事件
-   * （自然动作扫过极端姿势不会停留 → 不误触；有意缩放会在终点停住）。
-   */
-  arrivalDwellSec: number;
-  /** 事件冷却（秒）。 */
-  cooldownSec: number;
-  /** 单次缩放动画时长（秒，smoothStep 插值）。 */
-  animationSec: number;
-  /** 每次手势的缩放步长（0.20 = 放大 20%：×0.8；缩小 ÷0.8 可精确还原）。 */
-  step: number;
+  /** 张开手掌判定：指尖/指节到掌心距离比的最小值。规格默认 1.12。 */
+  openFingerRatio: number;
+  /** 张开手掌判定：5 组手指中至少几组伸直。规格默认 4。 */
+  openMinExtended: number;
   /** 手部置信度低于该值不参与手势。 */
   minConfidence: number;
+  /** 缩放灵敏度：targetPercent = entry × ratio^sensitivity。规格默认 1.0。 */
+  sensitivity: number;
+  /** 掌心距离低通的时间归一化系数（60fps 基准 alpha）。规格建议 0.15–0.25，默认 0.30。 */
+  smoothingAlpha: number;
+  /** 死区：双手距离变化比例低于该值不响应。规格默认 0.02（2%）。 */
+  deadZoneRatio: number;
+  /** 激活确认：双手张开需持续该时长才进入缩放模式（秒）。对应「连续 3 帧」。默认 0.08。 */
+  confirmSec: number;
+  /** 退出容差：双手不都张开持续该时长才退出（秒）。对应「连续丢失 2–3 帧」。默认 0.18。 */
+  lostExitSec: number;
+  /** 激活时的最小双手间距（掌宽倍数）——防止双手重叠时基线退化。默认 0.6。 */
+  minSeparationPw: number;
   /** 相机距离下限 = 基准距离 × minFactor（由 overlay 应用层夹紧）。 */
   minFactor: number;
   /** 相机距离上限 = 基准距离 × maxFactor。 */
@@ -66,16 +67,15 @@ export interface HandZoomConfig {
 }
 
 export const DEFAULT_HAND_ZOOM_CONFIG: HandZoomConfig = {
-  pinchedEnter: 0.28,
-  pinchedExit: 0.40,
-  spreadEnter: 0.80,
-  spreadExit: 0.65,
-  slowPhaseSec: 0.40,
-  arrivalDwellSec: 0.20,
-  cooldownSec: 0.35,
-  animationSec: 0.25,
-  step: 0.20,
+  openFingerRatio: 1.12,
+  openMinExtended: 4,
   minConfidence: 0.5,
+  sensitivity: 1.0,
+  smoothingAlpha: 0.30,
+  deadZoneRatio: 0.02,
+  confirmSec: 0.08,
+  lostExitSec: 0.18,
+  minSeparationPw: 0.6,
   minFactor: 0.35,
   maxFactor: 2.2
 };
@@ -84,22 +84,24 @@ export const DEFAULT_HAND_ZOOM_CONFIG: HandZoomConfig = {
 export const CAMERA_MIN_FACTOR = DEFAULT_HAND_ZOOM_CONFIG.minFactor;
 export const CAMERA_MAX_FACTOR = DEFAULT_HAND_ZOOM_CONFIG.maxFactor;
 
-/** 终点驻留的容差：d 在 enter 阈值内侧该范围内抖动不打断驻留计时（抗关键点噪声）。 */
-export const ARRIVAL_DWELL_SLACK = 0.04;
+/** 最小可信投影掌宽（归一化坐标，画幅修正后）——质量门控。 */
+export const MIN_PALM_SCALE = 0.015;
+/** 单帧掌心跳变上限（归一化坐标）：超过视为身份切换/误检。 */
+export const MAX_PALM_JUMP = 0.35;
 
-export type PinchPose = 'UNKNOWN' | 'PINCHED' | 'SPREAD';
+/** 离散缩放事件类型：连续模型恒不产生，保留供会话 schema（v1/v2）兼容。 */
 export type ZoomEvent = 'ZOOM_IN' | 'ZOOM_OUT';
 
-/** 一次已确认的慢速相位转换事件（唯一 sequenceId → 防重复执行）。 */
-export interface GestureTransition {
-  from: 'PINCHED' | 'SPREAD';
-  to: 'PINCHED' | 'SPREAD';
-  sequenceId: number;
-  /** 时间戳（秒，与 update.timeSec 同一时钟）。 */
-  timestamp: number;
-  /** 该相位的带内穿越时长（秒，按原始间距计时）。 */
-  phaseDurationSec: number;
-}
+/**
+ * 手势状态：
+ *   INACTIVE  双手未同时张开 / 输入无效 / 确认中（不缩放）
+ *   ACTIVE    双手张开、基线已校准 → 距离比连续控制缩放
+ */
+export type GestureState = 'INACTIVE' | 'ACTIVE';
+/** 兼容旧导入名（会话 schema 字段 currentPose 使用该联合类型）。 */
+export type PinchPose = GestureState;
+/** 诊断 / 会话记录用相位。 */
+export type ZoomPhase = 'IDLE' | 'ZOOMING';
 
 export interface HandZoomHandInput {
   detected: boolean;
@@ -110,45 +112,57 @@ export interface HandZoomHandInput {
 }
 
 export interface HandZoomUpdateInput {
-  hand: HandZoomHandInput | null;
-  /** 左手正在抓轴拖动（抓轴优先，状态机复位）。 */
+  /** 左手输入（null = 无手）。 */
+  left: HandZoomHandInput | null;
+  /** 右手输入（null = 无手）。 */
+  right: HandZoomHandInput | null;
+  /** 左手当前捏合状态（GestureDetector）：捏合手不算张开手。 */
+  leftPinching?: boolean;
+  /** 右手当前捏合状态（GestureDetector）：捏合手不算张开手。 */
+  rightPinching?: boolean;
+  /** 左手抓轴拖动中（轴优先：状态机立即复位）。 */
   axisDragActive: boolean;
-  /**
-   * 捏合点是否压在坐标轴上（hover 或已抓住，无论是否捏合）。
-   * 收拢相位在轴区内完成 → 视为抓轴意图，抑制缩小并复位（抓轴永远优先）。
-   */
-  axisHover?: boolean;
-  /** 左手当前捏合状态（GestureDetector）。axisHover 且捏合 → 抓轴意图，复位状态机。 */
-  pinching?: boolean;
   /** 帧间隔（秒）。 */
   dtSec: number;
   /** 当前时间戳（秒）。 */
   timeSec: number;
   /** 推理视频的真实宽高比（videoWidth / videoHeight），把 x 轴还原成各向同性几何。 */
   videoAspect?: number;
+  /** 当前相机缩放百分比（overlay.cameraZoomPercent，100 = 基准）。激活时作为 initialScale。 */
+  cameraZoomPercent: number;
 }
 
 export interface HandZoomUpdateResult {
-  /** 本帧触发的缩放事件（每个慢速相位仅在完成的那一帧为非 null）。 */
+  /** 恒为 null（连续模型无离散事件；保留供会话 schema 兼容）。 */
   event: ZoomEvent | null;
-  /** 本帧事件对应的转换序号（0 = 本帧无事件）。 */
+  /** 恒为 0（连续模型无离散事件）。 */
   sequenceId: number;
-  /** 本帧的捏合/张开状态（UNKNOWN = 未确立 / 已复位）。 */
+  /** 手势状态（INACTIVE / ACTIVE）。 */
   pose: PinchPose;
-  /** 归一化捏合距离（原始值，无手 null）。 */
+  /** 相位（IDLE / ZOOMING）。 */
+  phase: ZoomPhase;
+  /** 左手归一化捏合距离（仅诊断，不参与本手势判定；无有效手 null）。 */
   pinchDistance: number | null;
-  /** 当前相位已运动时长（ms；未在运动中 0）。 */
+  /** 双手掌心距离（掌宽倍数）；双手张开且几何可信的帧有值，其余 null。 */
+  separation: number | null;
+  /** 本帧双手是否都张开且几何可信（含确认期）。 */
+  bothOpen: boolean;
+  /** 缩放模式已持续时长（ms）；INACTIVE 为 0。 */
   motionMs: number;
-  /** 当前终点驻留已确认时长（ms；未在驻留确认中 0）。 */
+  /** 恒为 0（无锁定概念；保留供会话 schema 兼容）。 */
   dwellMs: number;
-  /** 本帧相机距离乘子（动画进行中 ≠ 1；其余恒为 1——手不动则相机不动）。 */
+  /** 本帧相机距离乘子 = 目标缩放百分比 ÷ 当前实际百分比（overlay.zoomByFactor 直接可用）。 */
   zoomFactor: number;
-  /** 缩放动画是否进行中（指示徽标用）。 */
+  /** 目标相机缩放百分比（夹紧后；激活帧 = entryPercent）。 */
+  zoomPercent: number;
+  /** 恒为 false（连续模型无离散动画；徽标用 pose==='ACTIVE'）。 */
   animating: boolean;
-  /** 本帧是否因不可信输入 / 轴交互 / 手丢失而复位状态机。 */
+  /** 本帧是否复位了状态机（手丢失 / 不都张开超时 / 轴拖动 / 几何不可信）。 */
   justReset: boolean;
-  resetReason?: 'hand-lost' | 'unstable' | 'axis-drag';
+  resetReason?: 'hand-lost' | 'unstable' | 'axis-drag' | 'not-open';
+  /** 恒为 0（连续模型无离散事件；保留供会话 schema 兼容）。 */
   gestureEventCount: number;
+  /** 恒为 0（连续模型无离散命令；保留供会话 schema 兼容）。 */
   zoomCommandCount: number;
   lastProcessedSequenceId: number;
 }
@@ -158,150 +172,213 @@ function dist2(a: { x: number; y: number }, b: { x: number; y: number }, aspectR
   return Math.hypot((a.x - b.x) * aspectRatio, a.y - b.y);
 }
 
-/**
- * 最小可信投影掌宽（归一化坐标，画幅修正后）——V2.5 质量门控。
- * 低于该值视为手太小/太远/误检，本帧不可信。
- */
-export const MIN_PALM_SCALE = 0.015;
-/** 单帧掌心跳变上限（归一化坐标）：超过视为身份切换/误检，本帧不可信。 */
-export const MAX_PALM_JUMP = 0.35;
+/** 单手几何评估结果（张开手掌判定 + 位置/尺度度量）。 */
+export interface HandGeometryEval {
+  /** 画幅修正后的掌宽（5↔17）。 */
+  palmWidth: number;
+  /** 掌心（landmark [0,5,9,13,17] 均值）归一化坐标（未做画幅修正的原始归一化值）。 */
+  palmCenterX: number;
+  palmCenterY: number;
+  /** 画幅修正后的掌心坐标。 */
+  palmCenterAx: number;
+  palmCenterAy: number;
+  /** 归一化拇指-食指间距 d = dist(4,8) ÷ 掌宽（仅诊断）。 */
+  pinchDistance: number;
+  /** 5 组手指（[8,6],[12,10],[16,14],[20,18],[4,3]）的伸直比（tip÷pip 到掌心距离）。 */
+  fingerRatios: number[];
+  /** 伸直指数（≥ openFingerRatio 的组数）。 */
+  extendedCount: number;
+  /** 是否张开手掌（extendedCount ≥ openMinExtended；不含 GestureDetector 捏合标志）。 */
+  open: boolean;
+}
 
-/** smoothStep 缓动。 */
-function smoothStep(t: number): number {
-  return t * t * (3 - 2 * t);
+/**
+ * 评估单手几何：掌心（规格口径 [0,5,9,13,17] 均值）、掌宽、张开判定（5 组伸直比）。
+ * 纯函数，供控制器与诊断 / 测试共用。
+ */
+export function evaluateHandGeometry(
+  lm: NormalizedLandmark[] | null | undefined,
+  aspectRatio: number,
+  openFingerRatio: number = DEFAULT_HAND_ZOOM_CONFIG.openFingerRatio,
+  openMinExtended: number = DEFAULT_HAND_ZOOM_CONFIG.openMinExtended
+): HandGeometryEval | null {
+  if (!lm || lm.length < 21) return null;
+  for (const p of lm) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+  }
+  const pcIdx = [0, 5, 9, 13, 17];
+  let cx = 0;
+  let cy = 0;
+  for (const i of pcIdx) {
+    cx += lm[i].x;
+    cy += lm[i].y;
+  }
+  cx /= pcIdx.length;
+  cy /= pcIdx.length;
+  const pc = { x: cx, y: cy }; // 原始归一化掌心（dist2 内部再做画幅修正）
+  const pcA = { x: cx * aspectRatio, y: cy };
+  const palmWidth = dist2(lm[5], lm[17], aspectRatio);
+  const pairs: Array<[number, number]> = [[8, 6], [12, 10], [16, 14], [20, 18], [4, 3]];
+  const fingerRatios = pairs.map(([tip, pip]) => {
+    const pipDist = Math.max(dist2(lm[pip], pc, aspectRatio), 1e-6);
+    return dist2(lm[tip], pc, aspectRatio) / pipDist;
+  });
+  const extendedCount = fingerRatios.reduce((n, r) => (r >= openFingerRatio ? n + 1 : n), 0);
+  const pinchDistance = dist2(lm[4], lm[8], aspectRatio) / Math.max(palmWidth, 1e-4);
+  return {
+    palmWidth,
+    palmCenterX: cx,
+    palmCenterY: cy,
+    palmCenterAx: pcA.x,
+    palmCenterAy: pcA.y,
+    pinchDistance,
+    fingerRatios,
+    extendedCount,
+    open: extendedCount >= openMinExtended
+  };
 }
 
 export class HandZoomController {
   private cfg: HandZoomConfig;
-  private pose: PinchPose = 'UNKNOWN';
-  /** 当前相位开始时刻（秒；d 离开源态退出阈值的第一帧）。 */
-  private motionStartSec: number | null = null;
-  /** 慢速候选到达终点态的时刻（秒；驻留确认计时起点）。 */
-  private arrivalStartSec: number | null = null;
-  /** 到达终点时的带内穿越时长（秒）。 */
-  private pendingPhaseSec: number | null = null;
-  private lastD: number | null = null;
-  private cooldownUntilSec = -1;
-  // 动画（factor 空间）：组合各帧乘子 = 精确的 from → to
-  private animFrom = 1;
-  private animTo = 1;
-  private animStartSec = -1;
-  private lastAppliedFactor = 1;
-  // V2.5.1 防重复执行第二道闸门（sequenceId 水位）
-  private transitionSeq = 0;
-  private lastProcessedSequenceId = 0;
-  private gestureEventCount = 0;
-  private zoomCommandCount = 0;
+  private state: GestureState = 'INACTIVE';
+  /** 双手张开连续确认时长（秒）。 */
+  private confirmSec = 0;
+  /** 双手不都张开连续时长（秒）——ACTIVE 期间累计到 lostExitSec 才退出。 */
+  private lostSec = 0;
+  /** 激活基线：双手掌心距离（掌宽单位，原始值）。 */
+  private initialSep = 0;
+  /** 激活时的相机缩放百分比（initialScale）。 */
+  private entryPercent = 100;
+  /** 平滑后的当前双手掌心距离（掌宽单位）；null = 未初始化。 */
+  private smoothSep: number | null = null;
+  /** ACTIVE 起始时间（秒）；用于 motionMs。 */
+  private activeStartSec = 0;
+  // 质量门控状态
+  private lastPalmCenterL: { x: number; y: number } | null = null;
+  private lastPalmCenterR: { x: number; y: number } | null = null;
   // 诊断
-  private lastRaw = 0;
   private lastPalmScale = 0;
   private lastReject: string | null = null;
-  private lastPalmCenter: { x: number; y: number } | null = null;
-  private lastEvent: ZoomEvent | null = null;
-  private lastAnimating = false;
+  private lastPinchDistance: number | null = null;
+  private lastSeparation: number | null = null;
   private lastZoomFactor = 1;
+  private lastZoomPercent = 100;
   private lastMotionMs = 0;
-  private lastDwellMs = 0;
-  private lastPhaseMs: number | null = null;
-  private lastPhaseSlow: boolean | null = null;
+  private lastBothOpen = false;
+  private activations = 0;
 
   constructor(config: Partial<HandZoomConfig> = {}) {
     this.cfg = { ...DEFAULT_HAND_ZOOM_CONFIG, ...config };
   }
 
-  /** 当前状态（UNKNOWN / PINCHED / SPREAD）。 */
-  get state(): PinchPose {
-    return this.pose;
+  /** 当前手势状态。 */
+  get stateValue(): GestureState {
+    return this.state;
   }
 
-  /** 当前归一化捏合距离（原始值）。 */
-  get pinchDistance(): number | null {
-    return this.lastD;
+  /** 当前双手间距（掌宽倍数，最近一次有效帧）。 */
+  get separation(): number | null {
+    return this.lastSeparation;
+  }
+
+  /** 本会话（自构造 / reset 起）缩放模式激活次数（诊断）。 */
+  get activationCount(): number {
+    return this.activations;
+  }
+
+  /** V2.8：当前生效配置的只读副本（会话记录 / 回放复现同一配置）。 */
+  getConfig(): HandZoomConfig {
+    return { ...this.cfg };
   }
 
   configure(patch: Partial<HandZoomConfig>): void {
     this.cfg = { ...this.cfg, ...patch };
   }
 
-  /** 完整复位（关闭功能 / 模式切换）：状态机 + 动画全部清空（移动即停）。 */
+  /** 完整复位：退出缩放模式并清空基线 / 门控状态（关闭功能 / 模式切换）。 */
   reset(): void {
-    this.pose = 'UNKNOWN';
-    this.motionStartSec = null;
-    this.arrivalStartSec = null;
-    this.pendingPhaseSec = null;
-    this.lastD = null;
-    this.cooldownUntilSec = -1;
-    this.animFrom = 1;
-    this.animTo = 1;
-    this.animStartSec = -1;
-    this.lastAppliedFactor = 1;
-    this.lastPalmCenter = null;
+    this.state = 'INACTIVE';
+    this.confirmSec = 0;
+    this.lostSec = 0;
+    this.initialSep = 0;
+    this.entryPercent = 100;
+    this.smoothSep = null;
+    this.activeStartSec = 0;
+    this.lastPalmCenterL = null;
+    this.lastPalmCenterR = null;
     this.lastReject = null;
+    this.lastSeparation = null;
+    this.lastPinchDistance = null;
+    this.lastZoomFactor = 1;
+    this.lastZoomPercent = 100;
+    this.lastMotionMs = 0;
+    this.lastBothOpen = false;
   }
 
-  /** 仅复位手势状态机（手丢失/不可信/轴交互）：已触发的有限动画继续走完。 */
-  private resetPoseMachine(): void {
-    this.pose = 'UNKNOWN';
-    this.motionStartSec = null;
-    this.arrivalStartSec = null;
-    this.pendingPhaseSec = null;
-    this.lastD = null;
-    this.lastPalmCenter = null;
-    this.lastReject = null;
-  }
-
-  /** V2.7 诊断快照（?debugHands=1 面板用）：不改变任何行为。 */
+  /** V2.10 诊断快照（?debugHands=1 面板用）：不改变任何行为。 */
   debugSnapshot(): {
     pose: PinchPose;
+    phase: ZoomPhase;
+    openBoth: boolean;
+    bothOpen: boolean;
+    separation: number | null;
+    initialSeparation: number;
+    entryZoomPercent: number;
+    zoomPercent: number;
+    activeMs: number;
+    motionMs: number;
+    confirmMs: number;
+    confirmNeedMs: number;
+    lostMs: number;
     rawPinchDistance: number;
     pinchDistance: number | null;
-    motionMs: number;
-    dwellMs: number;
-    arrivalPending: boolean;
     lastPhaseMs: number | null;
-    lastPhaseSlow: boolean | null;
     event: ZoomEvent | null;
     zoomFactor: number;
     animating: boolean;
     palmScale: number;
     rejected: string | null;
-    pinchedEnter: number;
-    pinchedExit: number;
-    spreadEnter: number;
-    spreadExit: number;
-    slowPhaseMs: number;
-    dwellMsCfg: number;
-    step: number;
+    openFingerRatio: number;
+    openMinExtended: number;
+    sensitivity: number;
+    smoothingAlpha: number;
+    deadZoneRatio: number;
     gestureEventCount: number;
     zoomCommandCount: number;
     lastProcessedSequenceId: number;
     transitionSeq: number;
   } {
     return {
-      pose: this.pose,
-      rawPinchDistance: this.lastRaw,
-      pinchDistance: this.lastD,
+      pose: this.state,
+      phase: this.state === 'ACTIVE' ? 'ZOOMING' : 'IDLE',
+      openBoth: this.lastBothOpen,
+      bothOpen: this.lastBothOpen,
+      separation: this.lastSeparation,
+      initialSeparation: this.initialSep,
+      entryZoomPercent: this.entryPercent,
+      zoomPercent: this.lastZoomPercent,
+      activeMs: this.lastMotionMs,
       motionMs: this.lastMotionMs,
-      dwellMs: this.lastDwellMs,
-      arrivalPending: this.arrivalStartSec !== null,
-      lastPhaseMs: this.lastPhaseMs,
-      lastPhaseSlow: this.lastPhaseSlow,
-      event: this.lastEvent,
+      confirmMs: Math.round(this.confirmSec * 1000),
+      confirmNeedMs: Math.round(this.cfg.confirmSec * 1000),
+      lostMs: Math.round(this.lostSec * 1000),
+      rawPinchDistance: this.lastPinchDistance ?? 0,
+      pinchDistance: this.lastPinchDistance,
+      lastPhaseMs: null,
+      event: null,
       zoomFactor: this.lastZoomFactor,
-      animating: this.lastAnimating,
+      animating: false,
       palmScale: this.lastPalmScale,
       rejected: this.lastReject,
-      pinchedEnter: this.cfg.pinchedEnter,
-      pinchedExit: this.cfg.pinchedExit,
-      spreadEnter: this.cfg.spreadEnter,
-      spreadExit: this.cfg.spreadExit,
-      slowPhaseMs: Math.round(this.cfg.slowPhaseSec * 1000),
-      dwellMsCfg: Math.round(this.cfg.arrivalDwellSec * 1000),
-      step: this.cfg.step,
-      gestureEventCount: this.gestureEventCount,
-      zoomCommandCount: this.zoomCommandCount,
-      lastProcessedSequenceId: this.lastProcessedSequenceId,
-      transitionSeq: this.transitionSeq
+      openFingerRatio: this.cfg.openFingerRatio,
+      openMinExtended: this.cfg.openMinExtended,
+      sensitivity: this.cfg.sensitivity,
+      smoothingAlpha: this.cfg.smoothingAlpha,
+      deadZoneRatio: this.cfg.deadZoneRatio,
+      gestureEventCount: 0,
+      zoomCommandCount: 0,
+      lastProcessedSequenceId: 0,
+      transitionSeq: this.activations
     };
   }
 
@@ -309,310 +386,220 @@ export class HandZoomController {
     const res: HandZoomUpdateResult = {
       event: null,
       sequenceId: 0,
-      pose: this.pose,
+      pose: this.state,
+      phase: this.state === 'ACTIVE' ? 'ZOOMING' : 'IDLE',
       pinchDistance: null,
+      separation: null,
+      bothOpen: false,
       motionMs: 0,
       dwellMs: 0,
       zoomFactor: 1,
-      animating: this.animStartSec >= 0,
+      zoomPercent: this.lastZoomPercent,
+      animating: false,
       justReset: false,
-      gestureEventCount: this.gestureEventCount,
-      zoomCommandCount: this.zoomCommandCount,
-      lastProcessedSequenceId: this.lastProcessedSequenceId
+      gestureEventCount: 0,
+      zoomCommandCount: 0,
+      lastProcessedSequenceId: 0
     };
 
-    // 动画推进与输入无关（有限动画一旦启动必须走完；动画期间的转换不启动新动画）。
-    const applyAnim = (timeSec: number): void => {
-      if (this.animStartSec < 0) {
-        res.zoomFactor = 1;
-        res.animating = false;
-        this.lastZoomFactor = 1;
-        this.lastAnimating = false;
-        return;
-      }
-      const p = Math.min(1, Math.max(0, (timeSec - this.animStartSec) / Math.max(1e-6, this.cfg.animationSec)));
-      const eased = smoothStep(p);
-      const cur = this.animFrom + (this.animTo - this.animFrom) * eased;
-      const factor = this.lastAppliedFactor > 0 ? cur / this.lastAppliedFactor : 1;
-      if (p >= 1) {
-        // 精确收尾：组合乘积 = animTo（无浮点残差）
-        const finalFactor = this.animTo / this.lastAppliedFactor;
-        this.lastAppliedFactor = this.animTo;
-        this.animStartSec = -1;
-        res.zoomFactor = finalFactor;
-        res.animating = false;
-      } else {
-        this.lastAppliedFactor = cur;
-        res.zoomFactor = factor;
-        res.animating = true;
-      }
-      this.lastZoomFactor = res.zoomFactor;
-      this.lastAnimating = res.animating;
-    };
-
-    // 手必须「新鲜」：检测到、非宽限陈旧帧、landmark 完整、置信度足够。
-    const hand = input.hand;
-    const fresh = Boolean(
-      hand &&
-      hand.detected &&
-      hand.heldMs <= 1 &&
-      hand.landmarks &&
-      hand.landmarks.length >= 21 &&
-      Number.isFinite(hand.handednessConfidence) &&
-      hand.handednessConfidence >= this.cfg.minConfidence
-    );
-    if (!fresh) {
-      // 永远不使用陈旧关键点做手势：取消当前相位并复位（不产生事件，动画走完）。
-      if (this.pose !== 'UNKNOWN' || this.motionStartSec !== null) {
-        res.justReset = true;
-        res.resetReason = hand && hand.detected && hand.heldMs > 1 ? 'unstable' : 'hand-lost';
-      }
-      this.resetPoseMachine();
-      res.pose = 'UNKNOWN';
-      res.pinchDistance = null;
-      applyAnim(input.timeSec);
-      return res;
-    }
-
-    const lm = hand!.landmarks!;
-    // 质量门控 ①：非有限坐标 → 本帧几何不可信。
-    for (const p of lm) {
-      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) {
-        this.lastReject = 'non-finite';
-        if (this.pose !== 'UNKNOWN' || this.motionStartSec !== null) {
+    /**
+     * 无效帧处理：INACTIVE → 清零确认计时；ACTIVE → 累计退出容差（lostSec），
+     * 满 lostExitSec 才退出并清空基线（容差期内保持 ACTIVE、不产生缩放输入）。
+     * 立即退出的唯一例外是抓轴拖动（轴优先，见 axisDragActive 分支）。
+     */
+    const invalidate = (reason: 'hand-lost' | 'unstable' | 'not-open'): HandZoomUpdateResult => {
+      this.confirmSec = 0;
+      this.lastBothOpen = false;
+      if (this.state === 'ACTIVE') {
+        this.lostSec += dt;
+        if (this.lostSec >= this.cfg.lostExitSec) {
           res.justReset = true;
-          res.resetReason = 'unstable';
+          res.resetReason = reason;
+          this.state = 'INACTIVE';
+          this.lostSec = 0;
+          this.initialSep = 0;
+          this.entryPercent = 100;
+          this.smoothSep = null;
+          this.activeStartSec = 0;
+          this.lastPalmCenterL = null;
+          this.lastPalmCenterR = null;
+          this.lastMotionMs = 0;
+          this.lastZoomFactor = 1;
+          res.pose = 'INACTIVE';
+          res.phase = 'IDLE';
+          return res;
         }
-        this.resetPoseMachine();
-        res.pose = 'UNKNOWN';
-        res.pinchDistance = null;
-        applyAnim(input.timeSec);
+        // 容差期内：保持 ACTIVE，不产生新的缩放输入。
+        res.pose = 'ACTIVE';
+        res.phase = 'ZOOMING';
+        res.motionMs = this.lastMotionMs;
+        res.zoomPercent = this.lastZoomPercent;
         return res;
       }
-    }
-    // 画幅各向同性修正：x 轴按真实视频宽高比还原（标定与运行时统一）。
-    const aspect = Number.isFinite(input.videoAspect) && input.videoAspect! > 0 ? input.videoAspect! : 4 / 3;
-    // 质量门控 ②：投影掌宽过小（手太小/太远/误检）。
-    const palmW = dist2(lm[5], lm[17], aspect);
-    this.lastPalmScale = palmW;
-    if (palmW < MIN_PALM_SCALE) {
-      this.lastReject = `invalid-geometry(palm=${palmW.toFixed(4)})`;
-      if (this.pose !== 'UNKNOWN' || this.motionStartSec !== null) {
-        res.justReset = true;
-        res.resetReason = 'unstable';
-      }
-      this.resetPoseMachine();
-      res.pose = 'UNKNOWN';
-      res.pinchDistance = null;
-      applyAnim(input.timeSec);
+      res.pose = 'INACTIVE';
+      res.phase = 'IDLE';
       return res;
-    }
-    // 质量门控 ③：掌心单帧跳变超限（身份切换 / 误检特征）。
-    const palmCenter = {
-      x: (lm[5].x + lm[17].x) / 2,
-      y: (lm[5].y + lm[17].y) / 2
     };
-    const prevCenter = this.lastPalmCenter;
-    this.lastPalmCenter = palmCenter;
-    if (prevCenter && Math.hypot(palmCenter.x - prevCenter.x, palmCenter.y - prevCenter.y) > MAX_PALM_JUMP) {
-      this.lastReject = 'palm-jump';
-      if (this.pose !== 'UNKNOWN' || this.motionStartSec !== null) {
-        res.justReset = true;
-        res.resetReason = 'unstable';
-      }
-      this.resetPoseMachine();
-      res.pose = 'UNKNOWN';
-      res.pinchDistance = null;
-      applyAnim(input.timeSec);
-      return res;
-    }
-    this.lastReject = null;
 
-    // 轴优先：抓轴拖动中 / 捏合点压在轴上并处于捏合（抓轴意图）→ 手势作废并复位。
-    if (input.axisDragActive || (input.axisHover && input.pinching)) {
-      if (this.pose !== 'UNKNOWN' || this.motionStartSec !== null) {
+    const t = input.timeSec;
+    const dt = Math.max(1 / 240, Math.min(0.1, Number.isFinite(input.dtSec) && input.dtSec > 0 ? input.dtSec : 1 / 60));
+
+    // 轴优先：抓轴拖动中 → 立即复位（不走退出容差）。
+    if (input.axisDragActive) {
+      this.confirmSec = 0;
+      if (this.state !== 'INACTIVE') {
         res.justReset = true;
         res.resetReason = 'axis-drag';
       }
-      this.resetPoseMachine();
-      res.pose = 'UNKNOWN';
-      res.pinchDistance = null;
-      applyAnim(input.timeSec);
+      this.state = 'INACTIVE';
+      this.lostSec = 0;
+      this.initialSep = 0;
+      this.entryPercent = 100;
+      this.smoothSep = null;
+      this.activeStartSec = 0;
+      this.lastPalmCenterL = null;
+      this.lastPalmCenterR = null;
+      this.lastBothOpen = false;
+      this.lastMotionMs = 0;
+      this.lastZoomFactor = 1;
+      res.pose = 'INACTIVE';
+      res.phase = 'IDLE';
       return res;
     }
 
-    // 归一化捏合距离（与 GestureDetector 同口径：dist(4,8) ÷ 掌宽，均画幅修正）。
-    // V2.7：状态机与测时全部使用**原始值**——不做低通滤波（EMA 滞后会把 30–130ms 的自然
-    // 快速穿越拉长到 200–900ms，导致「所有动作都被识别」）。噪声由滞后带 + 终点驻留抵抗。
-    const rawD = dist2(lm[4], lm[8], aspect) / Math.max(palmW, 1e-4);
-    this.lastRaw = rawD;
-    this.lastD = rawD;
-    const d = rawD;
-    const t = input.timeSec;
-    res.pinchDistance = d;
+    // 手必须「新鲜」：双手都检测到、非宽限陈旧帧、landmark 完整、置信度足够。
+    const isFresh = (h: HandZoomHandInput | null): boolean =>
+      Boolean(
+        h &&
+        h.detected &&
+        h.heldMs <= 1 &&
+        h.landmarks &&
+        h.landmarks.length >= 21 &&
+        Number.isFinite(h.handednessConfidence) &&
+        h.handednessConfidence >= this.cfg.minConfidence
+      );
+    const left = input.left;
+    const right = input.right;
+    if (!isFresh(left) || !isFresh(right)) {
+      const stale =
+        (left && left.detected && left.heldMs > 1) || (right && right.detected && right.heldMs > 1);
+      return invalidate(stale ? 'unstable' : 'hand-lost');
+    }
 
-    // ---- 滞后双态 + 相位计时 + 终点驻留确认状态机 ----
-    if (this.pose === 'UNKNOWN') {
-      this.motionStartSec = null;
-      this.arrivalStartSec = null;
-      this.pendingPhaseSec = null;
-      if (d <= this.cfg.pinchedEnter) {
-        this.pose = 'PINCHED'; // 基线（不触发）
-      } else if (d >= this.cfg.spreadEnter) {
-        this.pose = 'SPREAD'; // 基线（不触发）
-      }
-    } else if (this.pose === 'PINCHED') {
-      if (this.motionStartSec === null) {
-        // 离开捏合带 → 张开相位开始计时
-        if (d > this.cfg.pinchedExit) this.motionStartSec = t;
-      } else if (this.arrivalStartSec === null) {
-        if (d >= this.cfg.spreadEnter) {
-          const dur = Math.max(0, t - this.motionStartSec);
-          if (dur < this.cfg.slowPhaseSec) {
-            // 快速相位 = 准备动作：立即切到 SPREAD，不触发
-            this.motionStartSec = null;
-            this.pose = 'SPREAD';
-            this.completePhase('ZOOM_IN', dur, t, res);
-          } else {
-            // 慢速候选：进入终点驻留确认（手在张开位稳住才触发）
-            this.arrivalStartSec = t;
-            this.pendingPhaseSec = dur;
-          }
-        } else if (d <= this.cfg.pinchedEnter) {
-          // 中途回落：本次张开作废
-          this.motionStartSec = null;
-        }
-      } else {
-        // 慢速候选已到达张开位，等待驻留确认
-        if (d < this.cfg.spreadEnter - ARRIVAL_DWELL_SLACK) {
-          this.arrivalStartSec = null;
-          this.pendingPhaseSec = null;
-          if (d <= this.cfg.pinchedEnter) this.motionStartSec = null; // 退回捏合端 → 整段作废
-        } else if (t - this.arrivalStartSec >= this.cfg.arrivalDwellSec) {
-          const dur = this.pendingPhaseSec ?? 0;
-          this.arrivalStartSec = null;
-          this.pendingPhaseSec = null;
-          this.motionStartSec = null;
-          this.pose = 'SPREAD';
-          this.completePhase('ZOOM_IN', dur, t, res);
-        }
-      }
-    } else {
-      // SPREAD
-      if (this.motionStartSec === null) {
-        // 离开张开带 → 收拢相位开始计时
-        if (d < this.cfg.spreadExit) this.motionStartSec = t;
-      } else if (this.arrivalStartSec === null) {
-        if (d <= this.cfg.pinchedEnter) {
-          const dur = Math.max(0, t - this.motionStartSec);
-          if (input.axisHover) {
-            // 捏合点压在轴上 → 这是抓轴意图（轴优先），不缩小并复位。
-            this.lastPhaseMs = Math.round(dur * 1000);
-            this.lastPhaseSlow = null;
-            this.motionStartSec = null;
-            this.pose = 'UNKNOWN';
-            this.lastReject = 'axis-zone';
-          } else if (dur < this.cfg.slowPhaseSec) {
-            // 快速相位 = 准备动作：立即切到 PINCHED，不触发
-            this.motionStartSec = null;
-            this.pose = 'PINCHED';
-            this.completePhase('ZOOM_OUT', dur, t, res);
-          } else {
-            // 慢速候选：进入终点驻留确认
-            this.arrivalStartSec = t;
-            this.pendingPhaseSec = dur;
-          }
-        } else if (d >= this.cfg.spreadEnter) {
-          // 中途回升：本次收拢作废
-          this.motionStartSec = null;
-        }
-      } else {
-        // 慢速候选已到达捏合位，等待驻留确认
-        if (d > this.cfg.pinchedEnter + ARRIVAL_DWELL_SLACK) {
-          this.arrivalStartSec = null;
-          this.pendingPhaseSec = null;
-          if (d >= this.cfg.spreadEnter) this.motionStartSec = null; // 退回张开端 → 整段作废
-        } else if (t - this.arrivalStartSec >= this.cfg.arrivalDwellSec) {
-          const dur = this.pendingPhaseSec ?? 0;
-          this.arrivalStartSec = null;
-          this.pendingPhaseSec = null;
-          this.motionStartSec = null;
-          this.pose = 'PINCHED';
-          this.completePhase('ZOOM_OUT', dur, t, res);
+    // 质量门控 ①：非有限坐标 → 本帧几何不可信。
+    for (const lm of [left!.landmarks!, right!.landmarks!]) {
+      for (const p of lm) {
+        if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+          this.lastReject = 'non-finite';
+          return invalidate('unstable');
         }
       }
     }
+    const aspect = Number.isFinite(input.videoAspect) && input.videoAspect! > 0 ? input.videoAspect! : 4 / 3;
+    const geoL = evaluateHandGeometry(left!.landmarks, aspect, this.cfg.openFingerRatio, this.cfg.openMinExtended)!;
+    const geoR = evaluateHandGeometry(right!.landmarks, aspect, this.cfg.openFingerRatio, this.cfg.openMinExtended)!;
+    this.lastPalmScale = (geoL.palmWidth + geoR.palmWidth) / 2;
+    // 左手捏合距离仅作诊断（与 GestureDetector 同口径）。
+    this.lastPinchDistance = geoL.pinchDistance;
 
-    res.pose = this.pose;
-    res.motionMs = this.motionStartSec !== null ? Math.max(0, (t - this.motionStartSec) * 1000) : 0;
-    res.dwellMs = this.arrivalStartSec !== null ? Math.max(0, (t - this.arrivalStartSec) * 1000) : 0;
-    this.lastMotionMs = res.motionMs;
-    this.lastDwellMs = res.dwellMs;
+    // 质量门控 ②：投影掌宽过小（手太小/太远/误检）。
+    if (geoL.palmWidth < MIN_PALM_SCALE || geoR.palmWidth < MIN_PALM_SCALE) {
+      this.lastReject = `invalid-geometry(palm=${Math.min(geoL.palmWidth, geoR.palmWidth).toFixed(4)})`;
+      return invalidate('unstable');
+    }
+    // 质量门控 ③：掌心单帧跳变超限（身份切换 / 误检特征）。
+    const cL = { x: geoL.palmCenterX, y: geoL.palmCenterY };
+    const cR = { x: geoR.palmCenterX, y: geoR.palmCenterY };
+    const jumped =
+      (this.lastPalmCenterL && Math.hypot(cL.x - this.lastPalmCenterL.x, cL.y - this.lastPalmCenterL.y) > MAX_PALM_JUMP) ||
+      (this.lastPalmCenterR && Math.hypot(cR.x - this.lastPalmCenterR.x, cR.y - this.lastPalmCenterR.y) > MAX_PALM_JUMP);
+    this.lastPalmCenterL = cL;
+    this.lastPalmCenterR = cR;
+    if (jumped) {
+      this.lastReject = 'palm-jump';
+      return invalidate('unstable');
+    }
+    this.lastReject = null;
 
-    applyAnim(input.timeSec);
+    // 双手都张开（5 组伸直比 ≥4 组）且都未捏合。
+    const openBoth =
+      geoL.open && geoR.open && !input.leftPinching && !input.rightPinching;
+    this.lastBothOpen = openBoth;
+    if (!openBoth) {
+      return invalidate('not-open');
+    }
+
+    // —— 双手都张开的有效帧 ——
+    this.lostSec = 0;
+    const meanPalm = Math.max(this.lastPalmScale, 1e-4);
+    const sepPw = dist2(
+      { x: geoL.palmCenterAx, y: geoL.palmCenterAy },
+      { x: geoR.palmCenterAx, y: geoR.palmCenterAy },
+      1 // 已是画幅修正坐标
+    ) / meanPalm;
+    res.separation = sepPw;
+    this.lastSeparation = sepPw;
+    res.pinchDistance = geoL.pinchDistance;
+
+    if (this.state === 'INACTIVE') {
+      // 激活确认：连续双手张开 ≥ confirmSec 才进入缩放模式。
+      this.confirmSec += dt;
+      if (this.confirmSec < this.cfg.confirmSec) {
+        res.pose = 'INACTIVE';
+        res.phase = 'IDLE';
+        return res;
+      }
+      // 激活：记录 initialDistance 与 initialScale（当前相机缩放百分比）。
+      if (!(sepPw >= this.cfg.minSeparationPw)) {
+        // 双手几乎重叠：基线退化 → 等待分开一些再激活（保持确认计时）。
+        this.lastReject = 'too-close';
+        res.pose = 'INACTIVE';
+        res.phase = 'IDLE';
+        return res;
+      }
+      this.lastReject = null;
+      this.state = 'ACTIVE';
+      this.activations++;
+      this.initialSep = sepPw;
+      this.entryPercent =
+        Number.isFinite(input.cameraZoomPercent) && input.cameraZoomPercent > 0 ? input.cameraZoomPercent : 100;
+      this.smoothSep = sepPw; // 从原始值起步（首帧 ratio = 1）
+      this.activeStartSec = t;
+      this.lastMotionMs = 0;
+      this.lastZoomPercent = this.entryPercent;
+      this.lastZoomFactor = 1;
+      res.pose = 'ACTIVE';
+      res.phase = 'ZOOMING';
+      res.zoomPercent = this.entryPercent;
+      res.zoomFactor = 1; // 激活帧只建立基线（规格：激活帧 return，不缩放）
+      return res;
+    }
+
+    // —— ACTIVE：连续距离比控制 ——
+    this.activeStartSec = this.activeStartSec || t;
+    const alpha = 1 - Math.pow(1 - this.cfg.smoothingAlpha, dt * 60);
+    this.smoothSep = (this.smoothSep ?? sepPw) + alpha * (sepPw - (this.smoothSep ?? sepPw));
+    let ratio = this.smoothSep / Math.max(this.initialSep, 1e-6);
+    // 死区：距离变化 < deadZoneRatio 不响应（手部自然抖动）。
+    if (Math.abs(ratio - 1) < this.cfg.deadZoneRatio) ratio = 1;
+    const minPercent = 100 / this.cfg.maxFactor;
+    const maxPercent = 100 / this.cfg.minFactor;
+    const entry = this.entryPercent > 0 ? this.entryPercent : 100;
+    const target = Math.min(maxPercent, Math.max(minPercent, entry * Math.pow(ratio, this.cfg.sensitivity)));
+    const curPercent =
+      Number.isFinite(input.cameraZoomPercent) && input.cameraZoomPercent > 0 ? input.cameraZoomPercent : entry;
+    // 逐帧距离乘子 = 当前实际百分比 ÷ 目标百分比（zoomFactor 语义 = 相机距离乘子，与
+    // overlay.zoomByFactor 一致：距离 ×factor；percent = 100/距离因子 → 取倒数）。
+    // overlay 若已夹紧距离，该比值自纠正，不会越夹越偏。
+    const factor = curPercent / target;
+    res.zoomFactor = Math.abs(factor - 1) < 1e-6 ? 1 : factor;
+    res.zoomPercent = target;
+    this.lastZoomFactor = res.zoomFactor;
+    this.lastZoomPercent = target;
+    this.lastMotionMs = Math.round((t - this.activeStartSec) * 1000);
+    res.motionMs = this.lastMotionMs;
+    res.pose = 'ACTIVE';
+    res.phase = 'ZOOMING';
     return res;
-  }
-
-  /** 相位完成：慢速（≥ slowPhaseSec，且已在终点驻留确认）→ 生成转换事件并派发。 */
-  private completePhase(dir: ZoomEvent, durSec: number, timeSec: number, res: HandZoomUpdateResult): void {
-    const durMs = Math.round(durSec * 1000);
-    this.lastPhaseMs = durMs;
-    this.lastPhaseSlow = durSec >= this.cfg.slowPhaseSec;
-    if (!this.lastPhaseSlow) {
-      // 快速相位 = 准备动作（不触发）
-      return;
-    }
-    if (timeSec < this.cooldownUntilSec) return;
-    const transition: GestureTransition = {
-      from: dir === 'ZOOM_IN' ? 'PINCHED' : 'SPREAD',
-      to: dir === 'ZOOM_IN' ? 'SPREAD' : 'PINCHED',
-      sequenceId: ++this.transitionSeq,
-      timestamp: timeSec,
-      phaseDurationSec: durSec
-    };
-    if (this.acceptTransition(transition)) {
-      this.cooldownUntilSec = timeSec + this.cfg.cooldownSec;
-      res.event = dir;
-      res.sequenceId = transition.sequenceId;
-      this.lastEvent = dir;
-      res.gestureEventCount = this.gestureEventCount;
-      res.zoomCommandCount = this.zoomCommandCount;
-      res.lastProcessedSequenceId = this.lastProcessedSequenceId;
-    }
-  }
-
-  /**
-   * 防重复执行闸门（V2.5.1，沿用）：
-   *  - sequenceId ≤ lastProcessedSequenceId 的重复/过期回调忽略；
-   *  - 动画激活期不启动新动画（命令丢弃，不排队不重放；需新完整慢速相位）。
-   * 返回 true 表示本次转换真实启动了一条缩放命令。
-   */
-  acceptTransition(ev: GestureTransition): boolean {
-    if (!(ev.sequenceId > this.lastProcessedSequenceId)) return false;
-    this.lastProcessedSequenceId = ev.sequenceId;
-    this.gestureEventCount++;
-    if (this.animStartSec >= 0) return false;
-    if (ev.from === 'PINCHED' && ev.to === 'SPREAD') {
-      this.zoomCommandCount++;
-      this.startAnimation('ZOOM_IN', ev.timestamp);
-      return true;
-    }
-    if (ev.from === 'SPREAD' && ev.to === 'PINCHED') {
-      this.zoomCommandCount++;
-      this.startAnimation('ZOOM_OUT', ev.timestamp);
-      return true;
-    }
-    return false;
-  }
-
-  /** 事件 → 启动一次有限缩放动画（动画激活期由 acceptTransition 闸门拦截）。 */
-  private startAnimation(event: ZoomEvent, timeSec: number): void {
-    const stepFactor = event === 'ZOOM_IN' ? 1 - this.cfg.step : 1 / Math.max(1e-6, 1 - this.cfg.step);
-    // 相对「事件时刻的相机距离」从乘子 1 → stepFactor。必须重置 lastAppliedFactor
-    // （残留上一动画终值会把组合乘子放大成 stepFactor / 上一终值，破坏 IN/OUT 互逆性）。
-    this.animFrom = 1;
-    this.animTo = stepFactor;
-    this.lastAppliedFactor = 1;
-    this.animStartSec = timeSec;
   }
 }

@@ -29,6 +29,8 @@ function byId<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
+import { APP_VERSION } from './version';
+
 class AirDrawApp {
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
   private readonly video = byId<HTMLVideoElement>('cameraVideo');
@@ -75,6 +77,9 @@ class AirDrawApp {
   private lastDetectErrorToast = 0;
 
   constructor() {
+    // V2.8：品牌版本号来自单一权威来源 src/version.ts（index.html 静态文本为无脚本回退）。
+    const brandSub = document.querySelector('.brand-sub');
+    if (brandSub) brandSub.textContent = `v${APP_VERSION}`;
     this.drawingManager = new DrawingManager(
       this.drawingRenderer,
       this.coordinateMapper,

@@ -19,12 +19,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        # V2.8：升级到使用 node24 运行时的新主版本（v7.0.1），消除 Actions Node.js 20 弃用告警
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          # 项目自身 Node 兼容性：≥20.19（已在 22.23.4 验证）；与 Actions 内部 node24 运行时无关
+          node-version: '22'
           cache: npm
 
       - name: Install dependencies from lockfile
@@ -37,10 +39,12 @@ jobs:
         run: npm run build
 
       - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
+        # node24 运行时（v6.0.0）
+        uses: actions/configure-pages@v6
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        # composite 动作（内部使用 actions/upload-artifact v7）；v5.0.1
+        uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
@@ -53,4 +57,5 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        # node24 运行时（v5.0.1）
+        uses: actions/deploy-pages@v5

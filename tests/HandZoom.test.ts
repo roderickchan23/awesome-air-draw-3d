@@ -1,22 +1,28 @@
 /**
- * V2.6 左手双指捏合缩放（pinch-spread）测试。
- * - 度量：归一化拇指-食指间距 d = dist(4,8)÷掌宽(5,17)（画幅修正），与抓轴捏合同口径
- * - 手势：PINCHED ⇄ SPREAD 滞后双态；慢速相位（带内穿越 ≥ slowPhaseSec）触发一次缩放
- *   （PINCHED→SPREAD = 放大 ×0.8；SPREAD→PINCHED = 缩小 ÷0.8，互逆）；
- *   快速相位 = 准备动作不触发（快速捏合后再慢慢张开 → 只识别为放大）。
- * - 轴优先：拖轴中 / 捏合点压在轴上 → 状态机复位不缩放。
- * - 真实控制器集成 + 全真实管线（BimanualGestureManager）。
+ * V2.10 双手距离缩放（Two-Hand Open-Palm Distance Zoom，连续控制）测试。
+ *
+ * 规格要求覆盖的场景：
+ *   1. 双手张开向外移动 → 放大（percent 上升）
+ *   2. 双手张开向内移动 → 缩小（percent 下降）
+ *   3. 一手张开一手闭合 → 不缩放
+ *   4. 一只手暂时离开画面 → 退出；重获后重新校准基线（无跳变）
+ *   5. 双手保持静止 → 不缩放（factor 恒 1）
+ *   6. 手部自然抖动（< 2% 死区）→ 不响应
+ *   7. 快速开合移动 → 平滑限幅、方向正确、有界
+ *   8. 已有 3D 笔迹可见时缩放 → 只改相机，笔迹世界坐标不变
+ *
+ * 另含：激活确认（连续帧）、退出容差、轴优先、夹紧自纠正、帧率无关、
+ * 真实 V2Controller 集成（缩放期间抑制右手绘画、抓轴兼容、几何不变量）。
  */
 import { describe, it, before, after } from 'node:test';
 import * as THREE from 'three';
 import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 import { expect } from './assertHelpers';
 import {
-  HandZoomController, CAMERA_MIN_FACTOR, CAMERA_MAX_FACTOR, MIN_PALM_SCALE,
-  type ZoomEvent, type HandZoomUpdateResult
+  HandZoomController, evaluateHandGeometry, CAMERA_MIN_FACTOR, CAMERA_MAX_FACTOR, MIN_PALM_SCALE,
+  type HandZoomUpdateResult, type HandZoomHandInput
 } from '../src/spatial/HandZoomController';
 import { AxisGrabController, type AxisGrabInput } from '../src/spatial/AxisGrabController';
-import { BimanualGestureManager } from '../src/camera/BimanualGestureManager';
 import { V2Controller, type V2Host } from '../src/v2/V2Controller';
 import { DEFAULT_SETTINGS } from '../src/utils/Constants';
 import type { BimanualFrame, DetectedHand } from '../src/camera/BimanualTypes';
@@ -27,573 +33,455 @@ import type { FrameAxis } from '../src/spatial/CoordinateFrame';
 import { FRAME_GIZMO_SIZE } from '../src/spatial/CoordinateFrame';
 
 // =====================================================================
-// 合成手（确定性）：掌宽固定 0.18，d = 归一化拇指-食指间距
+// 合成手（确定性）
+//   掌宽 = 0.18 归一化 x；aspect=4/3 下画幅修正掌宽 = 0.24；掌心 = [0,5,9,13,17] 均值
 // =====================================================================
 
-const WX = 0.5;
-const WY = 0.55;
-const PALM_HALF = 0.09;
+type HandKind = 'open' | 'fist' | 'pinch';
 
 function lm(x: number, y: number): NormalizedLandmark {
   return { x, y, z: 0, visibility: 0.99 };
 }
 
-/** aspect=1 时 d = dist(4,8) ÷ dist(5,17) 恰为参数值。 */
-function makePinchLM(d: number): NormalizedLandmark[] {
-  const l: NormalizedLandmark[] = Array.from({ length: 21 }, () => lm(WX, WY));
-  l[0] = lm(WX, WY + 0.10);
-  l[5] = lm(WX - PALM_HALF, WY);
-  l[9] = lm(WX, WY - 0.08);
-  l[17] = lm(WX + PALM_HALF, WY);
-  const gap = d * 0.18;
-  l[4] = lm(WX - gap / 2, WY - 0.06);
-  l[8] = lm(WX + gap / 2, WY - 0.06);
+function makeHandLM(cx: number, cy: number, kind: HandKind): NormalizedLandmark[] {
+  const l: NormalizedLandmark[] = Array.from({ length: 21 }, () => lm(cx, cy));
+  l[0] = lm(cx, cy + 0.16);
+  l[1] = lm(cx - 0.11, cy + 0.05);
+  l[2] = lm(cx - 0.15, cy + 0.01);
+  l[3] = lm(cx - 0.18, cy - 0.02);
+  l[4] = lm(cx - 0.20, cy - 0.04);
+  l[5] = lm(cx - 0.09, cy + 0.04);
+  l[9] = lm(cx - 0.03, cy + 0.02);
+  l[13] = lm(cx + 0.03, cy + 0.02);
+  l[17] = lm(cx + 0.09, cy + 0.04);
+  const fx = [-0.09, -0.03, 0.03, 0.09];
+  const pips = [6, 10, 14, 18];
+  const dips = [7, 11, 15, 19];
+  const tips = [8, 12, 16, 20];
+  for (let f = 0; f < 4; f++) {
+    if (kind === 'fist') {
+      // 握拳：指尖卷回掌心（到掌心距离 < 指节到掌心距离 → 伸直比 < 1）
+      l[pips[f]] = lm(cx + fx[f] * 0.6, cy + 0.10);
+      l[dips[f]] = lm(cx + fx[f] * 0.45, cy + 0.06);
+      l[tips[f]] = lm(cx + fx[f] * 0.25, cy + 0.02);
+    } else {
+      l[pips[f]] = lm(cx + fx[f], cy - 0.06);
+      l[dips[f]] = lm(cx + fx[f], cy - 0.11);
+      l[tips[f]] = lm(cx + fx[f], cy - 0.16);
+    }
+  }
+  if (kind === 'pinch') {
+    // 拇指尖贴近食指尖 → 归一化捏合距离很小（拇指组不伸直；四指仍伸直）
+    l[3] = lm(cx - 0.11, cy - 0.14);
+    l[4] = lm(cx - 0.085, cy - 0.16);
+  }
   return l;
 }
 
-/** 围绕手腕缩放合成手（模拟手远离 / 极小投影）。 */
-function scalePinchLM(l: NormalizedLandmark[], s: number): NormalizedLandmark[] {
-  return l.map((p) => lm(WX + (p.x - WX) * s, WY + (p.y - WY) * s));
+function scaleHandLM(lm21: NormalizedLandmark[], cx: number, cy: number, s: number): NormalizedLandmark[] {
+  return lm21.map((p) => lm(cx + (p.x - cx) * s, cy + (p.y - cy) * s));
 }
 
 // =====================================================================
-// 驱动辅助
+// 驱动辅助（纯逻辑控制器）
 // =====================================================================
 
+const F60 = 1 / 60;
+const CY = 0.55;
+/** 中心（中间）位置：掌心水平距 0.20 ≡ 1.111 掌宽。 */
+const CENTER_L = 0.40;
+const CENTER_R = 0.60;
+/** 拉开后位置：0.40 ≡ 2.222 掌宽。 */
+const PULLED_L = 0.30;
+const PULLED_R = 0.70;
+/** 推压后位置：0.12 ≡ 0.667 掌宽。 */
+const INNER_L = 0.44;
+const INNER_R = 0.56;
+
 interface DriveFrame {
-  /** 归一化拇指-食指间距（null = 无手）。 */
-  d: number | null;
-  /** 覆盖 landmarks（NaN / 极小掌宽 / 平移跳变等质量门控测试用）。 */
-  landmarks?: NormalizedLandmark[];
-  dt?: number;
-  heldMs?: number;
-  detected?: boolean;
-  conf?: number;
+  lx: number | null;
+  rx: number | null;
+  leftKind?: HandKind;
+  rightKind?: HandKind;
+  leftPinching?: boolean;
+  rightPinching?: boolean;
   axisDrag?: boolean;
-  axisHover?: boolean;
-  pinching?: boolean;
+  dt?: number;
+  leftHeldMs?: number;
+  rightHeldMs?: number;
+  leftConf?: number;
+  rightConf?: number;
+  /** 覆盖左手/右手 landmarks（质量门控测试用）。 */
+  leftLM?: NormalizedLandmark[];
+  rightLM?: NormalizedLandmark[];
 }
 
 interface DriveResult {
-  events: ZoomEvent[];
-  eventCount: number;
   last: HandZoomUpdateResult;
-  /** 模拟相机距离（叠加 overlay 夹紧）。 */
-  dist: number;
+  /** 模拟相机缩放百分比（叠加夹紧）。 */
+  pct: number;
+  /** zoomFactor ≠ 1 的帧数。 */
   framesWithZoom: number;
   resetCount: number;
-  /** 事件帧的 sequenceId 序列。 */
-  sequenceIds: number[];
+  /** 激活次数（justReset 的 INACTIVE→ACTIVE 边沿由 pose 序列推导）。 */
+  activations: number;
 }
 
 let DRIVE_T_SEC = 10;
 
-function drive(ctl: HandZoomController, frames: DriveFrame[], startDist = 200): DriveResult {
-  const min = 200 * CAMERA_MIN_FACTOR;
-  const max = 200 * CAMERA_MAX_FACTOR;
-  let dist = Math.min(max, Math.max(min, startDist));
+function makeHandInput(lm21: NormalizedLandmark[] | null, opts: { heldMs?: number; conf?: number } = {}): HandZoomHandInput | null {
+  if (lm21 === null) return null;
+  return { detected: true, heldMs: opts.heldMs ?? 0, landmarks: lm21, handednessConfidence: opts.conf ?? 0.95 };
+}
+
+function drive(ctl: HandZoomController, frames: DriveFrame[], startPct = 100): DriveResult {
+  const minPct = 100 / CAMERA_MAX_FACTOR;
+  const maxPct = 100 / CAMERA_MIN_FACTOR;
+  let pct = Math.min(maxPct, Math.max(minPct, startPct));
   let last: HandZoomUpdateResult | null = null;
-  const events: ZoomEvent[] = [];
-  const sequenceIds: number[] = [];
   let framesWithZoom = 0;
   let resetCount = 0;
+  let activations = 0;
+  let prevActive = false;
   let tMs = DRIVE_T_SEC * 1000;
   for (const f of frames) {
-    tMs += (f.dt ?? 1 / 60) * 1000;
-    const landmarks = f.landmarks ?? (f.d === null ? null : makePinchLM(f.d));
+    tMs += (f.dt ?? F60) * 1000;
+    const leftLM = f.leftLM ?? (f.lx === null ? null : makeHandLM(f.lx, CY, f.leftKind ?? 'open'));
+    const rightLM = f.rightLM ?? (f.rx === null ? null : makeHandLM(f.rx, CY, f.rightKind ?? 'open'));
     last = ctl.update({
-      hand: landmarks === null
-        ? null
-        : {
-            detected: f.detected ?? true,
-            heldMs: f.heldMs ?? 0,
-            landmarks,
-            handednessConfidence: f.conf ?? 0.95
-          },
+      left: makeHandInput(leftLM, { heldMs: f.leftHeldMs, conf: f.leftConf }),
+      right: makeHandInput(rightLM, { heldMs: f.rightHeldMs, conf: f.rightConf }),
+      leftPinching: f.leftPinching ?? false,
+      rightPinching: f.rightPinching ?? false,
       axisDragActive: f.axisDrag ?? false,
-      axisHover: f.axisHover ?? false,
-      pinching: f.pinching ?? false,
-      dtSec: f.dt ?? 1 / 60,
+      dtSec: f.dt ?? F60,
       timeSec: tMs / 1000,
-      videoAspect: 1
+      videoAspect: 4 / 3,
+      cameraZoomPercent: pct
     });
-    if (last.event) {
-      events.push(last.event);
-      sequenceIds.push(last.sequenceId);
-    }
-    if (last.justReset) resetCount++;
     if (last.zoomFactor !== 1) framesWithZoom++;
-    dist = Math.min(max, Math.max(min, dist * last.zoomFactor));
+    if (last.justReset) resetCount++;
+    if (last.pose === 'ACTIVE' && !prevActive) activations++;
+    prevActive = last.pose === 'ACTIVE';
+    // zoomFactor = 距离乘子；percent = 100/距离因子 → pct /= factor
+    pct = Math.min(maxPct, Math.max(minPct, pct / last.zoomFactor));
   }
   DRIVE_T_SEC = tMs / 1000;
-  return { events, eventCount: events.length, last: last!, dist, framesWithZoom, resetCount, sequenceIds };
+  return { last: last!, pct, framesWithZoom, resetCount, activations };
 }
 
-const F60 = 1 / 60;
-
-function holdD(d: number | null, ms: number, dt = F60, extra: Partial<DriveFrame> = {}): DriveFrame[] {
-  return Array.from({ length: Math.max(1, Math.round(ms / 1000 / dt)) }, () => ({ d, dt, ...extra }));
+function holdBoth(lx: number | null, rx: number | null, ms: number, dt = F60, extra: Partial<DriveFrame> = {}): DriveFrame[] {
+  return Array.from({ length: Math.max(1, Math.round(ms / 1000 / dt)) }, () => ({ lx, rx, dt, ...extra }));
 }
 
-function rampD(from: number, to: number, ms: number, dt = F60): DriveFrame[] {
+function moveBoth(
+  lx0: number, rx0: number, lx1: number, rx1: number, ms: number,
+  dt = F60, extra: Partial<DriveFrame> = {}
+): DriveFrame[] {
   const n = Math.max(1, Math.round(ms / 1000 / dt));
-  return Array.from({ length: n }, (_, i) => ({ d: from + ((to - from) * (i + 1)) / n, dt }));
+  return Array.from({ length: n }, (_, i) => {
+    const k = (i + 1) / n;
+    return { lx: lx0 + (lx1 - lx0) * k, rx: rx0 + (rx1 - rx0) * k, dt, ...extra };
+  });
 }
 
-// 相位时长（V2.7：原始间距计时，无滤波滞后；slowPhaseSec=400ms，dwell=200ms）：
-// 慢速 1200ms 全行程 → 带内穿越(0.40↔0.80) ≈ 480ms ≥ 400ms；快速 120ms → 带内 ≈ 48ms ≪ 400ms。
-const SLOW_MS = 1200;
-const FAST_MS = 120;
-const SPREAD_D = 1.1;
-const PINCH_D = 0.10;
-
-/** SPREAD 基线（先建立稳定张开态，无事件）。 */
-const baseSpread = (): DriveFrame[] => holdD(SPREAD_D, 160);
-/** PINCHED 基线。 */
-const basePinched = (): DriveFrame[] => holdD(PINCH_D, 160);
-/** 快速捏合（准备动作）：SPREAD → PINCHED。 */
-const fastClose = (): DriveFrame[] => [...rampD(SPREAD_D, PINCH_D, FAST_MS), ...holdD(PINCH_D, 150)];
-/** 慢速捏合（缩小）：SPREAD → PINCHED。 */
-const slowClose = (): DriveFrame[] => [...rampD(SPREAD_D, PINCH_D, SLOW_MS), ...holdD(PINCH_D, 500)];
-/** 快速张开：PINCHED → SPREAD。 */
-const fastOpen = (): DriveFrame[] => [...rampD(PINCH_D, SPREAD_D, FAST_MS), ...holdD(SPREAD_D, 150)];
-/** 慢速张开（放大）：PINCHED → SPREAD。 */
-const slowOpen = (): DriveFrame[] => [...rampD(PINCH_D, SPREAD_D, SLOW_MS), ...holdD(SPREAD_D, 500)];
-
 // =====================================================================
-// 状态基线与度量
+// 张开手掌判定（规格口径：掌心 [0,5,9,13,17] + 5 组伸直比 ≥1.12，≥4/5）
 // =====================================================================
-describe('V2.6 捏合状态与度量', () => {
-  it('1. 基线：初始 d 判 PINCHED / SPREAD 均不触发；滞后带内保持 UNKNOWN', () => {
-    const a = drive(new HandZoomController(), holdD(PINCH_D, 200));
-    expect(a.last.pose).toBe('PINCHED');
-    expect(a.eventCount).toBe(0);
-    const b = drive(new HandZoomController(), holdD(SPREAD_D, 200));
-    expect(b.last.pose).toBe('SPREAD');
-    expect(b.eventCount).toBe(0);
-    const c = drive(new HandZoomController(), holdD(0.55, 200));
-    expect(c.last.pose).toBe('UNKNOWN');
-    expect(c.eventCount).toBe(0);
+describe('V2.10 张开手掌判定与掌心几何', () => {
+  it('1. 张开手 5 组全伸直；握拳 ≤1 组；捏合手四指伸直但拇指组失败（≥4/5 规则 + 捏合标志兜底）', () => {
+    const open = evaluateHandGeometry(makeHandLM(0.5, CY, 'open'), 4 / 3)!;
+    expect(open.open).toBe(true);
+    expect(open.extendedCount).toBe(5);
+    const fist = evaluateHandGeometry(makeHandLM(0.5, CY, 'fist'), 4 / 3)!;
+    expect(fist.extendedCount).toBeLessThanOrEqual(1);
+    expect(fist.open).toBe(false);
+    // 捏合手：四指伸直（4 组 ≥1.12）→ 几何上"open"，必须由 GestureDetector 捏合标志排除
+    const pinch = evaluateHandGeometry(makeHandLM(0.5, CY, 'pinch'), 4 / 3)!;
+    expect(pinch.extendedCount).toBe(4);
+    expect(pinch.open).toBe(true);
+    expect(pinch.pinchDistance).toBeLessThan(0.28);
   });
 
-  it('2. 画幅不变性：同一物理姿势在 16:9 与 4:3 画面下归一化捏合距离一致', () => {
-    const W1 = 568, H1 = 320, W2 = 640, H2 = 480;
-    const pixel = makePinchLM(0.6).map((p) => ({ x: p.x * W1, y: p.y * H1 }));
-    const lm16 = pixel.map((p) => lm(p.x / W1, p.y / H1));
-    const lm43 = pixel.map((p) => lm(p.x / W2, p.y / H2));
+  it('2. 掌心 = [0,5,9,13,17] 均值；双手掌心距（掌宽单位）= |Δx|·aspect ÷ 掌宽', () => {
+    const g = evaluateHandGeometry(makeHandLM(0.5, CY, 'open'), 4 / 3)!;
+    expect(Math.abs(g.palmCenterX - 0.5)).toBeLessThan(1e-9); // 布局左右对称 → 掌心 x = cx
+    const sepUnits = Math.abs(0.6 - 0.4) * (4 / 3) / 0.24;
+    expect(Math.abs(sepUnits - 1.1111111)).toBeLessThan(1e-6);
+  });
+
+  it('3. 距离比对手掌大小 / 摄像头距离尺度不变：整体缩放 0.35× 后 separations 等比 → 缩放结果一致', () => {
+    const s = 0.35;
     const ctlA = new HandZoomController();
     const ctlB = new HandZoomController();
-    const ra = ctlA.update({ hand: { detected: true, heldMs: 0, landmarks: lm16, handednessConfidence: 0.95 }, axisDragActive: false, dtSec: F60, timeSec: 10, videoAspect: W1 / H1 });
-    const rb = ctlB.update({ hand: { detected: true, heldMs: 0, landmarks: lm43, handednessConfidence: 0.95 }, axisDragActive: false, dtSec: F60, timeSec: 10, videoAspect: W2 / H2 });
-    expect(ra.pinchDistance !== null).toBe(true);
-    expect(rb.pinchDistance !== null).toBe(true);
-    expect(Math.abs(ra.pinchDistance! - rb.pinchDistance!)).toBeLessThan(1e-6);
-  });
-});
-
-// =====================================================================
-// 基本手势（用户场景）
-// =====================================================================
-describe('V2.6 基本手势：捏合-张开与速度判别', () => {
-  it('3. 用户场景：快速先捏合（准备）+ 慢慢张开 → 恰好一次 ZOOM_IN（快速捏合不触发缩小）', () => {
-    const ctl = new HandZoomController();
-    const r = drive(ctl, [...baseSpread(), ...fastClose(), ...slowOpen()]);
-    expect(r.events).toEqual(['ZOOM_IN']);
-    expect(Math.abs(r.dist - 200 * 0.8)).toBeLessThan(1e-9);
-  });
-
-  it('4. 慢慢捏合 → 恰好一次 ZOOM_OUT', () => {
-    const ctl = new HandZoomController();
-    const r = drive(ctl, [...baseSpread(), ...slowClose()]);
-    expect(r.events).toEqual(['ZOOM_OUT']);
-    expect(Math.abs(r.dist - 200 / 0.8)).toBeLessThan(1e-9);
+    const mk = (ctl: HandZoomController, scale: number): number => {
+      const frames: DriveFrame[] = [
+        ...holdBoth(0.5 - 0.1 * scale, 0.5 + 0.1 * scale, 200),
+        ...moveBoth(0.5 - 0.1 * scale, 0.5 + 0.1 * scale, 0.5 - 0.2 * scale, 0.5 + 0.2 * scale, 1000),
+        ...holdBoth(0.5 - 0.2 * scale, 0.5 + 0.2 * scale, 400)
+      ].map((f) => (scale === 1 ? f : {
+        ...f,
+        ...(f.lx !== null ? { leftLM: scaleHandLM(makeHandLM(f.lx, CY, 'open'), f.lx, CY, scale) } : {}),
+        ...(f.rx !== null ? { rightLM: scaleHandLM(makeHandLM(f.rx, CY, 'open'), f.rx, CY, scale) } : {})
+      }));
+      return drive(ctl, frames).pct;
+    };
+    const a = mk(ctlA, 1);
+    const b = mk(ctlB, s);
+    expect(Math.abs(a - b)).toBeLessThan(2.0); // 掌宽归一化 → 几乎一致（允许浮点/门控差异）
+    expect(a).toBeGreaterThan(150);
   });
 
-  it('5. 快速捏合 → 0 事件；快速张开 → 0 事件（准备动作不缩放）', () => {
-    const ctl = new HandZoomController();
-    const r = drive(ctl, [...baseSpread(), ...fastClose(), ...fastOpen()]);
-    expect(r.eventCount).toBe(0);
-    expect(r.dist).toBe(200);
-  });
-
-  it('6. 慢慢捏合 + 快速张开 → 仅一次 ZOOM_OUT（快速张开不触发放大）；保持收拢 10s 无更多事件', () => {
-    const ctl = new HandZoomController();
-    const r = drive(ctl, [...baseSpread(), ...slowClose(), ...fastOpen(), ...holdD(PINCH_D, 10000)]);
-    expect(r.events).toEqual(['ZOOM_OUT']);
-    expect(Math.abs(r.dist - 250)).toBeLessThan(1e-9);
-  });
-
-  it('7. 连续放大：快速捏合 + 慢速张开 ×3 → 3 次 ZOOM_IN（0.8³ 精确累积）', () => {
-    const ctl = new HandZoomController();
-    let frames: DriveFrame[] = [...baseSpread()];
-    for (let k = 0; k < 3; k++) frames = frames.concat(fastClose().slice(0, Math.round(FAST_MS / 1000 / F60)), holdD(PINCH_D, 120), slowOpen());
-    const r = drive(ctl, frames);
-    expect(r.events).toEqual(['ZOOM_IN', 'ZOOM_IN', 'ZOOM_IN']);
-    expect(Math.abs(r.dist - 200 * 0.8 ** 3)).toBeLessThan(1e-9);
-  });
-
-  it('8. 连续缩小：慢速捏合 + 快速张开 ×3 → 3 次 ZOOM_OUT（÷0.8³ 精确累积）', () => {
-    const ctl = new HandZoomController();
-    let frames: DriveFrame[] = [...baseSpread()];
-    for (let k = 0; k < 3; k++) frames = frames.concat(slowClose(), ...fastOpen().slice(0, Math.round(FAST_MS / 1000 / F60) + 4));
-    const r = drive(ctl, frames);
-    expect(r.events).toEqual(['ZOOM_OUT', 'ZOOM_OUT', 'ZOOM_OUT']);
-    expect(Math.abs(r.dist - 200 / 0.8 ** 3)).toBeLessThan(1e-9);
-  });
-
-  it('9. 慢速捏合 + 慢速张开 → OUT 后 IN，精确回到原距离（互逆成对）', () => {
-    const ctl = new HandZoomController();
-    const r = drive(ctl, [...baseSpread(), ...slowClose(), ...slowOpen()]);
-    expect(r.events).toEqual(['ZOOM_OUT', 'ZOOM_IN']);
-    expect(Math.abs(r.dist - 200)).toBeLessThan(1e-9);
-  });
-
-  it('10. 保持不动 10 秒：SPREAD / PINCHED 均 0 事件（静态姿势绝不连续缩放）', () => {
-    const a = drive(new HandZoomController(), holdD(SPREAD_D, 10000));
-    expect(a.eventCount).toBe(0);
-    expect(a.dist).toBe(200);
-    const b = drive(new HandZoomController(), holdD(PINCH_D, 10000));
-    expect(b.eventCount).toBe(0);
-    expect(b.dist).toBe(200);
-  });
-});
-
-// =====================================================================
-// 折返取消与噪声
-// =====================================================================
-describe('V2.6 折返取消与阈值噪声', () => {
-  it('11. 中途折返不触发：张开到带内（0.55）后回落、收拢到带内后回升 → 0 事件', () => {
+  it('4. 极小投影手（掌宽 < 0.015）质量门控拒绝', () => {
+    const tiny = scaleHandLM(makeHandLM(0.4, CY, 'open'), 0.4, CY, 0.05);
+    const g = evaluateHandGeometry(tiny, 4 / 3)!;
+    expect(g.palmWidth).toBeLessThan(MIN_PALM_SCALE);
     const ctl = new HandZoomController();
     const r = drive(ctl, [
-      ...basePinched(),
-      ...rampD(PINCH_D, 0.55, 300), ...holdD(0.55, 200), ...rampD(0.55, PINCH_D, 200), ...holdD(PINCH_D, 150),
-      ...rampD(PINCH_D, 0.55, 100) // 再从捏合进入带内
+      ...holdBoth(0.4, 0.6, 200).map((f) => ({ ...f, leftLM: tiny, rightLM: scaleHandLM(makeHandLM(0.6, CY, 'open'), 0.6, CY, 0.05) }))
     ]);
-    expect(r.eventCount).toBe(0);
-    expect(r.last.pose).toBe('PINCHED');
+    expect(r.last.pose).toBe('INACTIVE');
+    expect(r.pct).toBe(100);
+  });
+});
+
+// =====================================================================
+// 激活 / 退出 / 基线（规格稳定性机制）
+// =====================================================================
+describe('V2.10 激活确认、退出容差与基线校准', () => {
+  it('5. 激活确认：双手张开需持续 ≥ confirmSec(80ms)；激活帧只建基线（factor 1、percent = entry）', () => {
+    const ctl = new HandZoomController();
+    const r1 = drive(ctl, holdBoth(CENTER_L, CENTER_R, 60)); // < 80ms
+    expect(r1.last.pose).toBe('INACTIVE');
+    expect(r1.pct).toBe(100);
+    const ctl2 = new HandZoomController();
+    const r2 = drive(ctl2, [...holdBoth(CENTER_L, CENTER_R, 60), ...holdBoth(CENTER_L, CENTER_R, 60)]);
+    expect(r2.last.pose).toBe('ACTIVE');
+    expect(r2.pct).toBe(100); // 激活 + 静止 → 无缩放
+  });
+
+  it('6. 双手几乎重叠（间距 < 0.6 掌宽）不激活', () => {
+    const ctl = new HandZoomController();
+    const r = drive(ctl, holdBoth(0.52, 0.56, 400)); // 0.04·5.556 = 0.22 pw
+    expect(r.last.pose).toBe('INACTIVE');
+    expect(r.pct).toBe(100);
+  });
+
+  it('7. 场景 3：一手张开一手闭合 / 一手捏合 → 不缩放', () => {
+    const fist = drive(new HandZoomController(), [
+      ...holdBoth(CENTER_L, CENTER_R, 300, F60, { rightKind: 'fist' })
+    ]);
+    expect(fist.last.pose).toBe('INACTIVE');
+    expect(fist.pct).toBe(100);
+    const pinch = drive(new HandZoomController(), [
+      ...holdBoth(CENTER_L, CENTER_R, 300, F60, { rightKind: 'open', rightPinching: true })
+    ]);
+    expect(pinch.last.pose).toBe('INACTIVE');
+    expect(pinch.pct).toBe(100);
+  });
+
+  it('8. 退出容差：单帧手消失不退出；持续 > lostExitSec(180ms) 才退出', () => {
+    const ctl = new HandZoomController();
+    const r1 = drive(ctl, [
+      ...holdBoth(CENTER_L, CENTER_R, 200),      // 激活
+      { lx: null, rx: CENTER_R },                // 单帧闪烁
+      ...holdBoth(CENTER_L, CENTER_R, 100)
+    ]);
+    expect(r1.last.pose).toBe('ACTIVE'); // 容差期内恢复 → 仍激活
+    expect(r1.resetCount).toBe(0);
     const ctl2 = new HandZoomController();
     const r2 = drive(ctl2, [
-      ...baseSpread(),
-      ...rampD(SPREAD_D, 0.58, 300), ...holdD(0.58, 200), ...rampD(0.58, SPREAD_D, 200), ...holdD(SPREAD_D, 150)
+      ...holdBoth(CENTER_L, CENTER_R, 200),
+      ...holdBoth(null, CENTER_R, 400) // > 180ms
     ]);
-    expect(r2.eventCount).toBe(0);
-    expect(r2.last.pose).toBe('SPREAD');
+    expect(r2.last.pose).toBe('INACTIVE');
+    expect(r2.resetCount).toBeGreaterThanOrEqual(1);
+    expect(r2.pct).toBe(100);
   });
 
-  it('12. 阈值附近抖动：0 事件（滞回带 + 平滑滤波）', () => {
-    // 围绕 pinchedEnter 抖动（0.20↔0.36，不超过 pinchedExit 0.40）→ 留在 PINCHED，无相位
+  it('9. 场景 4：退出后重新张开 → 重新校准基线（新位置移动只产生相对新基线的缩放，无跳变）', () => {
     const ctl = new HandZoomController();
-    let frames: DriveFrame[] = [...basePinched()];
-    for (let i = 0; i < 30; i++) frames = frames.concat(holdD(i % 2 === 0 ? 0.20 : 0.36, 80));
+    // 第一段：CENTER → PULLED（ratio 2 → pct ≈200），随后右手握拳退出
+    const r1 = drive(ctl, [
+      ...holdBoth(CENTER_L, CENTER_R, 250),
+      ...moveBoth(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
+      ...holdBoth(PULLED_L, PULLED_R, 400),
+      ...holdBoth(PULLED_L, PULLED_R, 400, F60, { rightKind: 'fist' })
+    ]);
+    expect(r1.pct).toBeGreaterThan(180);
+    expect(r1.last.pose).toBe('INACTIVE');
+    // 第二段：双手在 PULLED 重新张开 → 新基线（initialSep = 2.22pw，entry = 当前 pct）
+    const r2 = drive(ctl, [
+      ...holdBoth(PULLED_L, PULLED_R, 250),
+      ...moveBoth(PULLED_L, PULLED_R, 0.34, 0.66, 600), // 间距 −10% → ratio ≈0.9
+      ...holdBoth(0.34, 0.66, 400)
+    ], r1.pct); // 相机百分比跨段延续（真实相机不会重置）
+    expect(r2.last.pose).toBe('ACTIVE');
+    expect(r2.pct).toBeLessThan(r1.pct);      // 向内 → 缩小
+    expect(r2.pct).toBeGreaterThan(r1.pct * 0.7); // 相对新基线（无跳变回 100）
+  });
+
+  it('10. 轴优先：抓轴拖动中立即复位（justReset axis-drag）', () => {
+    const ctl = new HandZoomController();
+    const r = drive(ctl, [
+      ...holdBoth(CENTER_L, CENTER_R, 250),
+      ...holdBoth(CENTER_L, CENTER_R, 100, F60, { axisDrag: true })
+    ]);
+    expect(r.resetCount).toBeGreaterThanOrEqual(1);
+    expect(r.last.pose).toBe('INACTIVE');
+    expect(r.pct).toBe(100);
+  });
+});
+
+// =====================================================================
+// 连续缩放方向与稳定性（规格核心场景 1/2/5/6/7）
+// =====================================================================
+describe('V2.10 连续距离缩放：方向、死区、平滑与夹紧', () => {
+  it('11. 场景 1：双手张开向外拉 → 放大（percent 上升并收敛于 entry×ratio）', () => {
+    const ctl = new HandZoomController();
+    const r = drive(ctl, [
+      ...holdBoth(CENTER_L, CENTER_R, 250),
+      ...moveBoth(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
+      ...holdBoth(PULLED_L, PULLED_R, 600)
+    ]);
+    expect(r.last.pose).toBe('ACTIVE');
+    expect(r.framesWithZoom).toBeGreaterThan(20);
+    // 距离比 2.222/1.111 = 2.0（sensitivity 1.0）→ 收敛 ≈200%
+    expect(r.pct).toBeGreaterThan(185);
+    expect(r.pct).toBeLessThan(210);
+  });
+
+  it('12. 场景 2：双手张开向内压 → 缩小（percent 下降）', () => {
+    const ctl = new HandZoomController();
+    const r = drive(ctl, [
+      ...holdBoth(PULLED_L, PULLED_R, 250),
+      ...moveBoth(PULLED_L, PULLED_R, INNER_L, INNER_R, 1200),
+      ...holdBoth(INNER_L, INNER_R, 600)
+    ]);
+    // 距离比 0.667/2.222 ≈ 0.3 → 收敛 ≈30%（夹紧下限 45.45%）
+    expect(r.pct).toBeLessThan(60);
+    expect(r.pct).toBeGreaterThanOrEqual(100 / CAMERA_MAX_FACTOR - 1e-6);
+  });
+
+  it('13. 场景 5：双手保持静止 → factor 恒 1、percent 不变', () => {
+    const ctl = new HandZoomController();
+    const r = drive(ctl, holdBoth(CENTER_L, CENTER_R, 10000));
+    expect(r.framesWithZoom).toBe(0);
+    expect(r.pct).toBe(100);
+    expect(r.last.pose).toBe('ACTIVE');
+  });
+
+  it('14. 场景 6：手部自然抖动（±1% 距离噪声）→ 死区内不响应', () => {
+    const ctl = new HandZoomController();
+    const frames: DriveFrame[] = [...holdBoth(CENTER_L, CENTER_R, 250)];
+    for (let i = 0; i < 120; i++) {
+      const jitter = (i % 2 === 0 ? 0.01 : -0.01) / 2; // ±0.5% 间距抖动
+      frames.push({ lx: CENTER_L - jitter, rx: CENTER_R + jitter });
+    }
     const r = drive(ctl, frames);
-    expect(r.eventCount).toBe(0);
-    // 围绕 spreadEnter 抖动（0.75↔0.86，不低于 spreadExit 0.65）→ 留在 SPREAD，无相位
-    const ctl2 = new HandZoomController();
-    let frames2: DriveFrame[] = [...baseSpread()];
-    for (let i = 0; i < 30; i++) frames2 = frames2.concat(holdD(i % 2 === 0 ? 0.75 : 0.86, 80));
-    const r2 = drive(ctl2, frames2);
-    expect(r2.eventCount).toBe(0);
-    expect(r2.last.pose).toBe('SPREAD');
-    // 跨越退出线但快速回落：每次都被「中途折返」取消
-    const ctl3 = new HandZoomController();
-    let frames3: DriveFrame[] = [...baseSpread()];
-    for (let i = 0; i < 20; i++) frames3 = frames3.concat(holdD(0.55, 80), holdD(SPREAD_D, 80));
-    const r3 = drive(ctl3, frames3);
-    expect(r3.eventCount).toBe(0);
+    expect(Math.abs(r.pct - 100)).toBeLessThan(1.0);
   });
 
-  it('13. 手丢失 / 陈旧帧 → 状态机复位（0 事件）；重获为基线，需完整慢速相位才触发', () => {
+  it('15. 场景 7：快速开合振荡 → 平滑限幅、有界、方向正确；停止后回到 entry 附近', () => {
     const ctl = new HandZoomController();
-    const r1 = drive(ctl, [...basePinched(), ...holdD(null, 200)]);
-    expect(r1.resetCount).toBeGreaterThan(0);
-    expect(r1.last.pose).toBe('UNKNOWN');
-    // 重获后直接 SPREAD：基线（无事件）
-    const r2 = drive(ctl, holdD(SPREAD_D, 300));
-    expect(r2.eventCount).toBe(0);
-    expect(r2.last.pose).toBe('SPREAD');
-    // 之后的慢速捏合正常触发
-    const r3 = drive(ctl, slowClose());
-    expect(r3.events).toEqual(['ZOOM_OUT']);
-  });
-
-  it('14. 质量门控：非有限坐标 / 极小掌宽 / 掌心跳变 → 复位、0 事件', () => {
-    const bad = makePinchLM(0.6);
-    bad[4] = { ...bad[4], x: NaN };
-    const ctl = new HandZoomController();
-    const rNaN = drive(ctl, [...holdD(SPREAD_D, 100), { d: null, landmarks: bad }, ...holdD(SPREAD_D, 100)]);
-    expect(rNaN.eventCount).toBe(0);
-    expect(rNaN.resetCount).toBeGreaterThan(0);
-    // 极小掌宽（整体缩至 5%：掌宽 0.009 < 0.015）
-    const tiny = scalePinchLM(makePinchLM(SPREAD_D), 0.05);
-    const ctl2 = new HandZoomController();
-    const rTiny = drive(ctl2, [...holdD(SPREAD_D, 100), ...holdD(0.2, 200).map(() => ({ d: null, landmarks: tiny }))]);
-    expect(rTiny.eventCount).toBe(0);
-    expect(computePalmScale(tiny)).toBeLessThan(MIN_PALM_SCALE);
-    // 掌心跳变（平移 +0.5）
-    const ctl3 = new HandZoomController();
-    const jumped = makePinchLM(SPREAD_D).map((p) => lm(p.x + 0.5, p.y));
-    const rJump = drive(ctl3, [...holdD(SPREAD_D, 100), { d: null, landmarks: jumped }, ...holdD(SPREAD_D, 100)]);
-    expect(rJump.resetCount).toBeGreaterThan(0);
-    expect(rJump.eventCount).toBe(0);
-  });
-});
-
-// =====================================================================
-// V2.7 防误触：原始间距计时（无滤波滞后）+ 慢速阈值 + 终点驻留确认
-// 实拍视频逐帧统计：自然动作的带内穿越时长 13/14 在 33–134ms；
-// 旧版对 EMA 后间距计时把它们拉长到 200–900ms → 所有动作都被识别。
-// =====================================================================
-describe('V2.7 防误触：慢速阈值 + 终点驻留确认', () => {
-  it('12b. 自然快速连续开合（实拍典型 60–200ms 带内穿越，复刻多种速度）→ 0 事件', () => {
-    const ctl = new HandZoomController();
-    let frames: DriveFrame[] = [...baseSpread()];
-    const ramps = [60, 90, 120, 160, 200];
-    for (const r of ramps) {
-      frames = frames.concat(
-        rampD(SPREAD_D, PINCH_D, r), holdD(PINCH_D, 120),
-        rampD(PINCH_D, SPREAD_D, r), holdD(SPREAD_D, 150)
-      );
+    const frames: DriveFrame[] = [...holdBoth(CENTER_L, CENTER_R, 250)];
+    for (let k = 0; k < 4; k++) {
+      frames.push(...moveBoth(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 300));
+      frames.push(...moveBoth(PULLED_L, PULLED_R, CENTER_L, CENTER_R, 300));
     }
-    const res = drive(ctl, frames);
-    expect(res.eventCount).toBe(0);
-    expect(res.dist).toBe(200);
+    frames.push(...holdBoth(CENTER_L, CENTER_R, 800));
+    const r = drive(ctl, frames);
+    expect(r.pct).toBeGreaterThan(95);
+    expect(r.pct).toBeLessThan(106); // 回到基线附近（EMA 收敛余差）
+    expect(r.last.pose).toBe('ACTIVE');
   });
 
-  it('12c. 慢速穿越但终点不停留（触及张开位立刻折返）→ 驻留未满足、0 事件', () => {
+  it('16. 夹紧与自纠正：持续拉大到上限 / 压到下限，percent 停在 [100/maxFactor, 100/minFactor]', () => {
     const ctl = new HandZoomController();
-    const r = drive(ctl, [
-      ...basePinched(),
-      ...rampD(PINCH_D, 0.86, SLOW_MS), // 带内 480ms 慢速到达
-      ...rampD(0.86, PINCH_D, 160),    // 到达后 2 帧内即折返（驻留 < 200ms）
-      ...holdD(PINCH_D, 300)
+    const rOut = drive(ctl, [
+      ...holdBoth(CENTER_L, CENTER_R, 250),
+      ...moveBoth(CENTER_L, CENTER_R, 0.05, 0.95, 1500),
+      ...holdBoth(0.05, 0.95, 800)
     ]);
-    expect(r.eventCount).toBe(0);
-    expect(r.last.pose).toBe('PINCHED');
-  });
-
-  it('12d. 慢速穿越 + 终点驻留 ≥ dwell → 恰好一次事件，且事件在驻留确认完成后才触发', () => {
-    const ctl = new HandZoomController();
-    // 从 PINCH_D 慢速张开到 0.82（刚越过张开线）后原地驻留：到达帧无事件，驻留满 200ms 后才触发
-    const frames: DriveFrame[] = [
-      ...basePinched(),
-      ...rampD(PINCH_D, 0.82, SLOW_MS),
-      ...holdD(0.82, 400)
-    ];
-    let arrivalT: number | null = null;
-    let eventT: number | null = null;
-    let t = 20;
-    for (const f of frames) {
-      t += (f.dt ?? F60);
-      const landmarks = f.landmarks ?? (f.d === null ? null : makePinchLM(f.d));
-      const res = ctl.update({
-        hand: landmarks === null ? null : { detected: f.detected ?? true, heldMs: f.heldMs ?? 0, landmarks, handednessConfidence: f.conf ?? 0.95 },
-        axisDragActive: false, axisHover: false, pinching: false,
-        dtSec: f.dt ?? F60, timeSec: t, videoAspect: 1
-      });
-      if (arrivalT === null && res.pose === 'PINCHED' && res.pinchDistance !== null && res.pinchDistance >= 0.8) {
-        // 仍在 PINCHED 但 d 已越过张开线 → 进入驻留确认
-        arrivalT = t;
-      }
-      if (res.event) { eventT = t; }
-    }
-    expect(eventT !== null).toBe(true);
-    expect(arrivalT !== null).toBe(true);
-    expect((eventT! - arrivalT!) * 1000).toBeGreaterThanOrEqual(199); // 事件不早于到达 + 200ms 驻留
-    expect(ctl.debugSnapshot().zoomCommandCount).toBe(1);
-  });
-
-  it('12e. 驻留确认被打断（到终点后短暂离开又回来）→ 计时重置，仅一次事件', () => {
-    const ctl = new HandZoomController();
-    // 到达 0.82 后驻留 100ms → 跌回 0.70（< 0.80-0.04）→ 回到 0.82 再驻留 300ms
-    const r = drive(ctl, [
-      ...basePinched(),
-      ...rampD(PINCH_D, 0.82, SLOW_MS),
-      ...holdD(0.82, 100),
-      ...holdD(0.70, 60),
-      ...holdD(0.82, 500)
+    expect(rOut.pct).toBeLessThanOrEqual(100 / CAMERA_MIN_FACTOR + 1e-6);
+    const ctl2 = new HandZoomController();
+    const rIn = drive(ctl2, [
+      ...holdBoth(PULLED_L, PULLED_R, 250),
+      ...moveBoth(PULLED_L, PULLED_R, 0.57, 0.59, 1500),
+      ...holdBoth(0.57, 0.59, 800)
     ]);
-    expect(r.events).toEqual(['ZOOM_IN']);
-    expect(Math.abs(r.dist - 160)).toBeLessThan(1e-9);
+    expect(rIn.pct).toBeGreaterThanOrEqual(100 / CAMERA_MAX_FACTOR - 1e-6);
   });
 
-  it('12f. 实拍快速穿越回归：带内 40ms 的完整开合即使终点长驻留也不触发（速度门槛拦截）', () => {
-    const ctl = new HandZoomController();
+  it('17. 灵敏度：sensitivity=2 时同一动作的 percent = entry × ratio²', () => {
+    const ctl = new HandZoomController({ sensitivity: 2 });
     const r = drive(ctl, [
-      ...baseSpread(),
-      ...rampD(SPREAD_D, PINCH_D, 110),
-      ...holdD(PINCH_D, 600),
-      ...rampD(PINCH_D, SPREAD_D, 110),
-      ...holdD(SPREAD_D, 600)
+      ...holdBoth(CENTER_L, CENTER_R, 250),
+      ...moveBoth(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
+      ...holdBoth(PULLED_L, PULLED_R, 800)
     ]);
-    expect(r.eventCount).toBe(0);
-  });
-});
-
-// =====================================================================
-// 相机数学与动画
-// =====================================================================
-describe('V2.6 相机数学与动画', () => {
-  it('15. 动画精确收尾：慢速张开的组合乘子 = 0.8（无浮点残差），动画结束后不再有缩放帧', () => {
-    const ctl = new HandZoomController();
-    const r = drive(ctl, [...basePinched(), ...slowOpen()]);
-    expect(r.events).toEqual(['ZOOM_IN']);
-    expect(Math.abs(r.dist - 160)).toBeLessThan(1e-9);
-    expect(r.framesWithZoom).toBeGreaterThanOrEqual(12); // ≈250ms @60fps
-    expect(r.framesWithZoom).toBeLessThanOrEqual(18);
-    const after = drive(ctl, holdD(SPREAD_D, 400), r.dist);
-    expect(after.framesWithZoom).toBe(0);
-    expect(after.dist).toBe(r.dist);
+    // ratio → 2 → pct → 400 → 夹紧 285.7
+    expect(r.pct).toBeGreaterThan(280);
+    expect(r.pct).toBeLessThanOrEqual(100 / CAMERA_MIN_FACTOR + 1e-6);
   });
 
-  it('16. 动画激活期的慢速相位 → 不启动新动画（命令丢弃）；动画结束后新慢速相位正常触发', () => {
-    const ctl = new HandZoomController({ cooldownSec: 0.1, animationSec: 2.0 });
-    // SPREAD → 慢速捏合（OUT@≈1.2s，动画 2.0s）→ 慢速张开在该动画期结束前完成（事件 ≈2.77s < 3.22s）→ 丢弃
-    const r = drive(ctl, [...baseSpread(), ...slowClose(), ...slowOpen()]);
-    expect(r.events).toEqual(['ZOOM_OUT']);
-    expect(Math.abs(r.dist - 250)).toBeLessThan(1e-9); // 仅一次 OUT，被丢弃的 IN 未叠加
-    const snap = ctl.debugSnapshot();
-    expect(snap.zoomCommandCount).toBe(1);
-    expect(snap.gestureEventCount).toBeGreaterThanOrEqual(2); // 第二次慢相位已到达终点驻留确认但动画激活期丢弃
-    // 此后新的慢速捏合（动画已结束）→ 正常触发（尾部补足 2.0s 动画）
-    const r2 = drive(ctl, [...slowClose(), ...holdD(PINCH_D, 2400)], r.dist);
-    expect(r2.events).toEqual(['ZOOM_OUT']);
-    expect(Math.abs(r2.dist - 250 / 0.8)).toBeLessThan(1e-9);
-  });
-
-  it('17. 帧率无关：同一慢速收拢时间线在 30fps 与 60fps 下事件与结果一致', () => {
-    const run = (fps: number): { events: ZoomEvent[]; dist: number } => {
+  it('18. 帧率无关：同一物理时间线在 30fps 与 60fps 下结果一致（<2%）', () => {
+    const run = (fps: number): number => {
       const ctl = new HandZoomController();
       const dt = 1 / fps;
-      const r = drive(ctl, [
-        ...holdD(SPREAD_D, 160, dt),
-        ...rampD(SPREAD_D, PINCH_D, SLOW_MS, dt),
-        ...holdD(PINCH_D, 500, dt)
-      ]);
-      return { events: r.events, dist: r.dist };
+      return drive(ctl, [
+        ...holdBoth(CENTER_L, CENTER_R, 250, dt),
+        ...moveBoth(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200, dt),
+        ...holdBoth(PULLED_L, PULLED_R, 600, dt)
+      ], 100).pct;
     };
     const a = run(60);
     const b = run(30);
-    expect(a.events).toEqual(['ZOOM_OUT']);
-    expect(b.events).toEqual(['ZOOM_OUT']);
-    expect(Math.abs(a.dist - b.dist)).toBeLessThan(1e-6);
+    expect(Math.abs(a - b)).toBeLessThan(2);
+    expect(a).toBeGreaterThan(150);
   });
 
-  it('18. 相机夹紧：连续慢速缩小至 maxFactor / 连续慢速放大至 minFactor，不越界', () => {
-    // 缩小：慢速捏合 + 快速张开 ×6 → 撞 max 440
+  it('19. 双手交叉（左右互换位置）→ 分段作废后按新顺序继续，不崩溃不误判方向', () => {
     const ctl = new HandZoomController();
-    let frames: DriveFrame[] = [...baseSpread()];
-    for (let k = 0; k < 6; k++) frames = frames.concat(slowClose(), ...fastOpen().slice(0, Math.round(FAST_MS / 1000 / F60) + 4));
-    const r = drive(ctl, frames);
-    expect(r.dist).toBeCloseTo(200 * CAMERA_MAX_FACTOR, 6);
-    // 放大：慢速张开 + 快速捏合 ×6 → 撞 min 70
-    const ctl2 = new HandZoomController();
-    let frames2: DriveFrame[] = [...basePinched()];
-    for (let k = 0; k < 6; k++) frames2 = frames2.concat(slowOpen(), ...fastClose().slice(0, Math.round(FAST_MS / 1000 / F60) + 4));
-    const r2 = drive(ctl2, frames2);
-    expect(r2.dist).toBeCloseTo(200 * CAMERA_MIN_FACTOR, 6);
-  });
-
-  it('19. sequenceId 去重闸门：重复派发同一转换 / 旧序号 → 0 额外缩放命令', () => {
-    const ctl = new HandZoomController();
-    drive(ctl, baseSpread());
-    const ev = { from: 'PINCHED' as const, to: 'SPREAD' as const, sequenceId: 1, timestamp: DRIVE_T_SEC + 1, phaseDurationSec: 0.5 };
-    expect(ctl.acceptTransition(ev)).toBe(true);
-    expect(ctl.acceptTransition({ ...ev })).toBe(false);
-    expect(ctl.acceptTransition({ ...ev, sequenceId: 0 })).toBe(false);
-    expect(ctl.debugSnapshot().zoomCommandCount).toBe(1);
-    expect(ctl.debugSnapshot().lastProcessedSequenceId).toBe(1);
+    const r = drive(ctl, [
+      ...holdBoth(CENTER_L, CENTER_R, 250),
+      ...moveBoth(CENTER_L, CENTER_R, CENTER_R, CENTER_L, 800), // 交叉
+      ...holdBoth(CENTER_R, CENTER_L, 300)
+    ]);
+    expect(r.last.pose).toBe('ACTIVE');
+    // 交叉后间距回到原值 → percent 回到 entry 附近
+    expect(r.pct).toBeLessThan(115);
   });
 });
 
 // =====================================================================
-// 轴优先
-// =====================================================================
-describe('V2.6 轴优先：碰到坐标轴不缩放', () => {
-  it('20. 拖轴期间状态机复位：0 事件；拖轴后需完整慢速相位', () => {
-    const ctl = new HandZoomController();
-    const dragFrames: DriveFrame[] = [];
-    for (let i = 0; i < 40; i++) dragFrames.push({ d: i % 2 === 0 ? SPREAD_D : PINCH_D, axisDrag: true });
-    const r = drive(ctl, dragFrames);
-    expect(r.eventCount).toBe(0);
-    expect(r.last.pose).toBe('UNKNOWN');
-    // 拖轴结束：SPREAD 基线（无事件）
-    const r2 = drive(ctl, holdD(SPREAD_D, 300));
-    expect(r2.eventCount).toBe(0);
-    // 之后的慢速捏合正常触发
-    const r3 = drive(ctl, slowClose());
-    expect(r3.events).toEqual(['ZOOM_OUT']);
-  });
-
-  it('21. 捏合点压在轴上：收拢完成被抑制（不缩小）并复位；离开轴后张开仅基线不放大', () => {
-    const ctl = new HandZoomController();
-    // 慢速收拢全程捏合点压在轴上（axisHover=true，尚未捏合稳定）→ 完成帧抑制 ZOOM_OUT
-    const r = drive(ctl, [
-      ...baseSpread(),
-      ...rampD(SPREAD_D, PINCH_D, SLOW_MS).map((f) => ({ ...f, axisHover: true })),
-      ...holdD(PINCH_D, 200, F60, { axisHover: true })
-    ]);
-    expect(r.eventCount).toBe(0);
-    expect(r.dist).toBe(200); // 未缩小（抑制生效）
-    // 离开轴后：捏合状态为基线（无事件），再慢慢张开 → 正常放大一次
-    const r2 = drive(ctl, [...holdD(PINCH_D, 100), ...slowOpen()]);
-    expect(r2.events).toEqual(['ZOOM_IN']);
-    expect(Math.abs(r2.dist - 160)).toBeLessThan(1e-9);
-  });
-
-  it('21b. 压轴且已捏合（axisHover + pinching）→ 立即复位（抓轴优先）、0 事件', () => {
-    const ctl = new HandZoomController();
-    const r = drive(ctl, [
-      ...baseSpread(),
-      ...rampD(SPREAD_D, PINCH_D, SLOW_MS).slice(0, 20),
-      ...holdD(0.6, 100, F60, { axisHover: true, pinching: true })
-    ]);
-    expect(r.eventCount).toBe(0);
-    expect(r.last.pose).toBe('UNKNOWN');
-    expect(r.resetCount).toBeGreaterThan(0);
-  });
-});
-
-// =====================================================================
-// 真实 V2Controller 集成
+// 真实 V2Controller 集成（缩放抑制绘画 / 抓轴兼容 / 几何不变量 / 笔迹不动）
 // =====================================================================
 
 class FakeElement {
-  id = '';
-  className = '';
+  style: Record<string, string> = {};
   textContent = '';
   innerHTML = '';
+  classList = { add(): void {}, remove(): void {}, toggle(): boolean { return false; } };
   dataset: Record<string, string> = {};
-  style: Record<string, string> = {};
-  classList = {
-    add: () => {}, remove: () => {}, toggle: () => false, contains: () => false
-  };
+  appendChild(): void {}
   addEventListener(): void {}
   removeEventListener(): void {}
-  querySelector(): FakeElement { return new FakeElement(); }
-  querySelectorAll(): FakeElement[] { return []; }
-  appendChild(el: FakeElement): FakeElement { return el; }
-  remove(): void {}
   setAttribute(): void {}
   getAttribute(): string | null { return null; }
-  getBoundingClientRect() {
-    return { x: 0, y: 0, width: VW, height: VH, left: 0, top: 0, right: VW, bottom: VH };
+  querySelector(): FakeElement { return new FakeElement(); }
+  querySelectorAll(): { forEach(): void } & Array<never> {
+    return Object.assign([] as never[], { forEach(): void {} });
   }
-  click(): void {}
-  contains(): boolean { return false; }
 }
 
-const elements = new Map<string, FakeElement>();
 function fakeDoc(): unknown {
   return {
-    getElementById(id: string): FakeElement {
-      let el = elements.get(id);
-      if (!el) { el = new FakeElement(); el.id = id; elements.set(id, el); }
-      return el;
-    },
-    querySelector(): FakeElement { return new FakeElement(); },
-    querySelectorAll(): FakeElement[] { return []; },
-    createElement(): FakeElement { return new FakeElement(); },
-    addEventListener(): void {},
+    createElement: () => new FakeElement() as unknown as HTMLElement,
+    getElementById: () => new FakeElement() as unknown as HTMLElement,
+    // 面板构造器会对根元素 querySelectorAll('[data-s]' 等) → 返回空列表
+    querySelector: () => null,
+    querySelectorAll: () => [] as unknown as NodeListOf<Element>,
     body: new FakeElement(),
     documentElement: new FakeElement()
   };
@@ -621,6 +509,7 @@ const VH = 600;
 const VIDEO_W = 640;
 const VIDEO_H = 480;
 const CAM_DIST = 500;
+const PALM_HALF = 0.09;
 
 const camera = new THREE.PerspectiveCamera(50, VW / VH, 1, 4000);
 camera.position.set(0, 0, CAM_DIST);
@@ -633,12 +522,16 @@ function screenOf(p: THREE.Vector3): { x: number; y: number } {
   return { x: ((v.x + 1) / 2) * VW, y: ((1 - v.y) / 2) * VH };
 }
 
-function put(l: NormalizedLandmark[], i: number, x: number, y: number): void {
-  l[i] = lm(x, y);
+/** 以屏幕像素位置生成张开手掌（左手/右手角色）。 */
+function makeOpenHandPx(role: 'Left' | 'Right', mid: { x: number; y: number }): DetectedHand {
+  const cx = mid.x / VW;
+  const cy = mid.y / VH;
+  const l = makeHandLM(cx, cy, 'open');
+  return { landmarks: l, worldLandmarks: null, handedness: role, handednessConfidence: 0.99, timestamp: performance.now() };
 }
 
-/** 右手绘制/常规手势手（保持与既有测试一致：pinching 控制拇指-食指间距）。 */
-function makeGestureHand(role: 'Left' | 'Right', mid: { x: number; y: number }, pinching: boolean, openFingers = false): DetectedHand {
+/** 捏合手（绘画 / 抓轴测试）。 */
+function makeGestureHand(role: 'Left' | 'Right', mid: { x: number; y: number }, pinching: boolean): DetectedHand {
   const cx = mid.x / VW;
   const cy = mid.y / VH;
   const d = pinching ? 0.004 : 0.10;
@@ -649,34 +542,6 @@ function makeGestureHand(role: 'Left' | 'Right', mid: { x: number; y: number }, 
   l[17] = lm(cx + PALM_HALF, cy + 0.06);
   l[4] = lm(cx - d / 2, cy);
   l[8] = lm(cx + d / 2, cy);
-  if (openFingers) {
-    const dirs = [-0.35, -0.12, 0.1, 0.33];
-    const tips = [8, 12, 16, 20];
-    const pips = [6, 10, 14, 18];
-    for (let f = 0; f < 4; f++) {
-      const tipD = 0.75;
-      const pipD = 0.5;
-      put(l, tips[f], cx + Math.sin(dirs[f]) * tipD, cy - Math.cos(dirs[f]) * tipD * 0.8);
-      put(l, pips[f], cx + Math.sin(dirs[f]) * pipD, cy - Math.cos(dirs[f]) * pipD * 0.8);
-    }
-    l[4] = lm(cx - 0.16, cy - 0.02);
-  }
-  return { landmarks: l, worldLandmarks: null, handedness: role, handednessConfidence: 0.99, timestamp: performance.now() };
-}
-
-/** 左手捏合缩放用：可精确控制归一化拇指-食指间距 d（aspect 4:3 下 gap_x = d×0.18）。 */
-function makeZoomHand(role: 'Left' | 'Right', mid: { x: number; y: number }, dNorm: number): DetectedHand {
-  const cx = mid.x / VW;
-  const cy = mid.y / VH;
-  const l: NormalizedLandmark[] = Array.from({ length: 21 }, (_, i) => lm(cx + (i % 5) * 0.002, cy + Math.floor(i / 5) * 0.002));
-  l[0] = lm(cx, cy + 0.12);
-  l[5] = lm(cx - PALM_HALF, cy + 0.06);
-  l[9] = lm(cx, cy + 0.04);
-  l[17] = lm(cx + PALM_HALF, cy + 0.06);
-  // 掌宽（aspect 修正后）= 0.18×4/3 = 0.24；拇指-食指横距 = dNorm×0.18 → 归一化距离 = dNorm
-  const gap = dNorm * 0.18;
-  l[4] = lm(cx - gap / 2, cy - 0.02);
-  l[8] = lm(cx + gap / 2, cy - 0.02);
   return { landmarks: l, worldLandmarks: null, handedness: role, handednessConfidence: 0.99, timestamp: performance.now() };
 }
 
@@ -693,18 +558,15 @@ class FakeOverlay {
   videoElement = { readyState: 4, videoWidth: VIDEO_W, videoHeight: VIDEO_H } as unknown as HTMLVideoElement;
   zoomCalls: number[] = [];
   zoomIndicator: { active: boolean; percent: number } = { active: false, percent: 100 };
-  /** V2.5.1：模拟真实 overlay 的相机距离（zoomByFactor 改变它）与工作区边界盒记录。 */
   simCameraDistance = CAM_DIST;
   workspaceBoundsCalls: Array<[number, number, number]> = [];
   lastFrameQuaternion: THREE.Quaternion | null = null;
   viewportW(): number { return VW; }
   viewportH(): number { return VH; }
   visibleWidthAtZ0(): number {
-    // 真实语义：随「当前相机距离」变化（Bug 2 的耦合源）
     return 2 * this.simCameraDistance * Math.tan(THREE.MathUtils.degToRad(25)) * (VW / VH);
   }
   referenceVisibleWidthAtZ0(): number {
-    // 基准距离下的参考宽度：缩放无关
     return 2 * CAM_DIST * Math.tan(THREE.MathUtils.degToRad(25)) * (VW / VH);
   }
   get cameraDistance(): number { return this.simCameraDistance; }
@@ -797,212 +659,210 @@ async function makeReadyRig(): Promise<Rig> {
   return rig;
 }
 
-/** 逐 tick 驱动左手归一化捏合距离序列（右手固定待机）。 */
-function driveLeft(
-  rig: Rig,
-  frames: Array<{ d: number | null; x?: number; y?: number; withRight?: DetectedHand }>,
-  startMs = 1000
-): void {
-  const idleRight = makeGestureHand('Right', { x: 460, y: 250 }, false);
-  let t = startMs;
-  for (const f of frames) {
-    t += 16.67;
-    const left = f.d === null ? null : makeZoomHand('Left', { x: f.x ?? 150, y: f.y ?? 400 }, f.d);
-    rig.tick(t, left, f.withRight ?? idleRight);
-  }
-}
-
-const tickHold = (d: number, ms: number, extra: Partial<{ x: number; y: number }> = {}) =>
-  Array.from({ length: Math.max(1, Math.round(ms / 1000 / F60)) }, () => ({ d, ...extra }));
-const tickRamp = (from: number, to: number, ms: number) => {
+interface OpenStep { l: number | null; r: number | null; lPinch?: boolean; rPinch?: boolean; lKind?: HandKind; rKind?: HandKind }
+const seqHold = (l: number | null, r: number | null, ms: number, extra: Partial<OpenStep> = {}): OpenStep[] =>
+  Array.from({ length: Math.max(1, Math.round(ms / 1000 / F60)) }, () => ({ l, r, ...extra }));
+const seqMove = (l0: number, r0: number, l1: number, r1: number, ms: number): OpenStep[] => {
   const n = Math.max(1, Math.round(ms / 1000 / F60));
-  return Array.from({ length: n }, (_, i) => ({ d: from + ((to - from) * (i + 1)) / n }));
+  return Array.from({ length: n }, (_, i) => {
+    const k = (i + 1) / n;
+    return { l: l0 + (l1 - l0) * k, r: r0 + (r1 - r0) * k };
+  });
 };
 
-describe('V2.6 真实 V2Controller 集成（双指捏合缩放）', () => {
-  it('22. 用户场景集成：快速捏合 + 慢速张开 → 恰好一次缩放（组合乘子 0.8）；保持张开 600 帧零增长', async () => {
+/** 逐 tick 驱动双手（归一化掌心 x + 姿势覆盖）。 */
+function runOpen(rig: Rig, steps: OpenStep[], startMs: number): number {
+  let t = startMs;
+  for (const s of steps) {
+    t += 16.67;
+    const left = s.l === null ? null : makeOpenHandPx('Left', { x: s.l * VW, y: CY * VH });
+    const right = s.r === null ? null : makeOpenHandPx('Right', { x: s.r * VW, y: CY * VH });
+    if (s.lKind === 'fist' && left && s.l !== null) {
+      (left.landmarks as NormalizedLandmark[]) = makeHandLM(s.l, CY, 'fist');
+    }
+    rig.tick(t, left, right);
+  }
+  return t;
+}
+
+describe('V2.10 真实 V2Controller 集成（双手距离缩放）', () => {
+  it('20. 场景 1（集成）：双手张开向外拉 → 相机距离缩短（放大）；静止 600 帧 0 新缩放；徽标在激活期点亮', async () => {
     const rig = await makeReadyRig();
-    driveLeft(rig, [
-      ...tickHold(SPREAD_D, 160),
-      ...tickRamp(SPREAD_D, PINCH_D, FAST_MS), ...tickHold(PINCH_D, 150),
-      ...tickRamp(PINCH_D, SPREAD_D, SLOW_MS), ...tickHold(SPREAD_D, 500)
-    ]);
-    const product = rig.overlay.zoomCalls.reduce((s, f) => s * f, 1);
-    expect(rig.overlay.zoomCalls.length).toBeGreaterThan(10);
-    expect(Math.abs(product - 0.8)).toBeLessThan(1e-6);
-    expect(rig.overlay.zoomIndicator.active).toBe(false);
-    // 继续保持张开 600 帧（10s）→ 无更多缩放调用
+    const t1 = runOpen(rig, seqHold(CENTER_L, CENTER_R, 250), 1000);
+    expect(rig.overlay.zoomIndicator.active).toBe(true); // ACTIVE
+    const t2 = runOpen(rig, [
+      ...seqMove(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
+      ...seqHold(PULLED_L, PULLED_R, 600)
+    ], t1);
+    expect(rig.overlay.zoomCalls.length).toBeGreaterThan(20);
+    expect(rig.overlay.simCameraDistance).toBeLessThan(CAM_DIST * 0.65); // 明显放大
+    expect(rig.overlay.cameraZoomPercent).toBeGreaterThan(150);
     const before = rig.overlay.zoomCalls.length;
-    driveLeft(rig, tickHold(SPREAD_D, 10000), 5000);
-    expect(rig.overlay.zoomCalls.length).toBe(before);
+    runOpen(rig, seqHold(PULLED_L, PULLED_R, 10000), t2);
+    expect(rig.overlay.zoomCalls.length).toBe(before); // 静止 → 相机不动
+    expect(rig.overlay.zoomIndicator.active).toBe(true);
   });
 
-  it('23. 慢速捏合 → 一次 ZOOM_OUT；右手捏合绘制同时继续产生采样', async () => {
+  it('21. 场景 3（集成）：右手捏合绘画时左手张开移动不触发缩放；笔画正常提交与撤销', async () => {
     const rig = await makeReadyRig();
-    driveLeft(rig, [
-      ...tickHold(SPREAD_D, 160),
-      ...tickRamp(SPREAD_D, PINCH_D, SLOW_MS), ...tickHold(PINCH_D, 400)
-    ]);
-    const product = rig.overlay.zoomCalls.reduce((s, f) => s * f, 1);
-    expect(Math.abs(product - 1.25)).toBeLessThan(1e-6); // ÷0.8
-    // 右手绘制
-    const idleLeft = null;
-    const idleLeftHand = makeZoomHand('Left', { x: 150, y: 400 }, PINCH_D);
-    for (let i = 0; i < 12; i++) rig.tick(5000 + i * 16.67, idleLeftHand, makeGestureHand('Right', { x: 460 + i * 4, y: 250 }, true));
-    const pts = rig.controller.spatialDrawing.strokes.current?.points ?? [];
-    expect(pts.length).toBeGreaterThan(3);
-    void idleLeft;
-  });
-
-  it('24. 轴优先：捏合点压在轴上 → 抓轴（不缩放）；拖动期间 0 缩放；松开后不放大', async () => {
-    const rig = await makeReadyRig();
-    const origin = screenOf(new THREE.Vector3(0, 0, 0));
-    const endX = screenOf(new THREE.Vector3(FRAME_GIZMO_SIZE, 0, 0));
-    const grabMid = { x: (origin.x + endX.x) / 2, y: origin.y };
-    // 手在轴中点处慢慢捏合（d: 1.1 → 0.1）：捏合点压在轴上 → 抓轴，不产生 ZOOM_OUT
-    const frames = [...tickRamp(SPREAD_D, PINCH_D, SLOW_MS), ...tickHold(PINCH_D, 300)];
     let t = 1000;
-    for (const f of frames) {
+    for (let i = 0; i < 40; i++) {
       t += 16.67;
-      rig.tick(t, makeZoomHand('Left', grabMid, f.d), makeGestureHand('Right', { x: 460, y: 250 }, false));
+      const lx = CENTER_L - (0.10 * i) / 40;
+      rig.tick(
+        t,
+        makeOpenHandPx('Left', { x: lx * VW, y: CY * VH }),
+        makeGestureHand('Right', { x: 420 + i * 3, y: 260 }, true)
+      );
     }
-    const axisState = (rig.controller as unknown as { axisGrab: { grabbedAxis: string | null } }).axisGrab.grabbedAxis;
-    expect(axisState !== null).toBe(true);
-    // 捏合后拖动旋转坐标系
-    for (let i = 0; i < 15; i++) {
+    expect(rig.overlay.zoomCalls.length).toBe(0); // 右手捏合 → 缩放不参与
+    for (let i = 0; i < 12; i++) {
       t += 16.67;
-      rig.tick(t, makeZoomHand('Left', { x: grabMid.x, y: grabMid.y + i * 3 }, PINCH_D), makeGestureHand('Right', { x: 460, y: 250 }, false));
+      rig.tick(t, makeOpenHandPx('Left', { x: PULLED_L * VW, y: CY * VH }), makeGestureHand('Right', { x: 540 + i * 2, y: 260 }, false));
     }
-    expect(rig.overlay.zoomCalls.length).toBe(0); // 全程 0 缩放
-    expect(rig.overlay.lastFrameQuaternion!.equals(new THREE.Quaternion())).toBe(false); // 但确实旋转了
-    // 松开（慢速张开）：抓轴释放后的张开仅基线，不放大
-    for (const f of [...tickRamp(PINCH_D, SPREAD_D, SLOW_MS), ...tickHold(SPREAD_D, 300)]) {
-      t += 16.67;
-      rig.tick(t, makeZoomHand('Left', { x: grabMid.x, y: grabMid.y + 45 }, f.d), makeGestureHand('Right', { x: 460, y: 250 }, false));
-    }
-    expect(rig.overlay.zoomCalls.length).toBe(0);
-  });
-
-  it('25. 缩放不反馈到坐标系几何：边界盒尺寸不变、quaternion 不变；相机距离确实改变', async () => {
-    const rig = await makeReadyRig();
-    driveLeft(rig, tickHold(SPREAD_D, 100));
-    const callsBefore = rig.overlay.workspaceBoundsCalls.length;
-    expect(callsBefore).toBeGreaterThanOrEqual(1);
-    const dims0 = rig.overlay.workspaceBoundsCalls[callsBefore - 1].slice();
-    expect(Math.abs(dims0[0] - rig.overlay.referenceVisibleWidthAtZ0())).toBeLessThan(1e-6);
-    const q0 = rig.overlay.lastFrameQuaternion!.clone();
-    // 慢速张开（放大一次）
-    driveLeft(rig, [
-      ...tickHold(PINCH_D, 100),
-      ...tickRamp(PINCH_D, SPREAD_D, SLOW_MS), ...tickHold(SPREAD_D, 500)
-    ], 2000);
-    expect(rig.overlay.simCameraDistance).toBeLessThan(CAM_DIST - 1); // 相机 dolly 了
-    expect(rig.overlay.workspaceBoundsCalls.length).toBe(callsBefore);
-    for (const d of rig.overlay.workspaceBoundsCalls) expect(d).toEqual(dims0);
-    expect(rig.overlay.lastFrameQuaternion!.equals(q0)).toBe(true);
-  });
-
-  it('26. 右手绘制与撤销 / 重做在手势缩放特性存在时保持正常', async () => {
-    const rig = await makeReadyRig();
-    const idleLeft = makeZoomHand('Left', { x: 150, y: 400 }, SPREAD_D);
-    for (let i = 0; i < 12; i++) rig.tick(1000 + i * 16.67, idleLeft, makeGestureHand('Right', { x: 420 + i * 4, y: 250 }, true));
-    for (let i = 0; i < 12; i++) rig.tick(1200 + i * 16.67, idleLeft, makeGestureHand('Right', { x: 460, y: 250 }, false));
     const doc = (rig.controller as unknown as { strokeDoc: { count: number; undo(): boolean; redo(): boolean } }).strokeDoc;
-    expect(doc.count).toBeGreaterThanOrEqual(1);
+    expect(doc.count >= 1).toBe(true);
     expect(doc.undo()).toBe(true);
     expect(doc.redo()).toBe(true);
   });
 
-  it('27. AxisGrabController.grabSuppressed 能力保留（V2.6 起恒传 false，抓轴随时可用）', () => {
+  it('22. 缩放激活期间抑制右手绘画（规格：双手缩放时关闭 Draw Mode）；退出后绘画恢复', async () => {
+    const rig = await makeReadyRig();
+    // 1) 双手张开 → 激活缩放
+    let t = runOpen(rig, seqHold(CENTER_L, CENTER_R, 300), 1000);
+    expect(rig.overlay.zoomIndicator.active).toBe(true);
+    // 2) 缩放激活期间右手捏合并移动：被抑制 → 不产生笔画
+    for (let i = 0; i < 8; i++) {
+      t += 16.67;
+      rig.tick(
+        t,
+        makeOpenHandPx('Left', { x: CENTER_L * VW, y: CY * VH }),
+        makeGestureHand('Right', { x: 420 + i * 6, y: 260 }, true)
+      );
+    }
+    const doc = (rig.controller as unknown as { strokeDoc: { count: number } }).strokeDoc;
+    expect(doc.count).toBe(0); // 抑制生效（含退出容差窗口）
+    // 3) 缩放已因右手捏合退出（容差 180ms 过后）→ 继续捏合绘画，笔画开始并提交
+    for (let i = 0; i < 30; i++) {
+      t += 16.67;
+      rig.tick(
+        t,
+        makeOpenHandPx('Left', { x: CENTER_L * VW, y: CY * VH }),
+        makeGestureHand('Right', { x: 470 + i * 3, y: 260 }, true)
+      );
+    }
+    for (let i = 0; i < 12; i++) {
+      t += 16.67;
+      rig.tick(
+        t,
+        makeOpenHandPx('Left', { x: CENTER_L * VW, y: CY * VH }),
+        makeGestureHand('Right', { x: 560 + i * 2, y: 260 }, false)
+      );
+    }
+    expect(doc.count).toBe(1); // 退出后绘画恢复，恰好一笔
+  });
+
+  it('23. 轴优先（集成）：左手捏合抓轴拖动 → 全程 0 缩放；坐标系确实旋转', async () => {
+    const rig = await makeReadyRig();
+    const origin = screenOf(new THREE.Vector3(0, 0, 0));
+    const endX = screenOf(new THREE.Vector3(FRAME_GIZMO_SIZE, 0, 0));
+    const grabMid = { x: (origin.x + endX.x) / 2, y: origin.y };
+    let t = 1000;
+    for (let i = 0; i < 16; i++) {
+      t += 16.67;
+      rig.tick(t, makeGestureHand('Left', grabMid, true), makeOpenHandPx('Right', { x: CENTER_R * VW, y: CY * VH }));
+    }
+    const axisGrab = (rig.controller as unknown as { axisGrab: { grabbedAxis: string | null } }).axisGrab;
+    expect(axisGrab.grabbedAxis !== null).toBe(true);
+    for (let i = 0; i < 15; i++) {
+      t += 16.67;
+      rig.tick(t, makeGestureHand('Left', { x: grabMid.x, y: grabMid.y + i * 3 }, true), makeOpenHandPx('Right', { x: CENTER_R * VW, y: CY * VH }));
+    }
+    expect(rig.overlay.zoomCalls.length).toBe(0);
+    expect(rig.overlay.lastFrameQuaternion!.equals(new THREE.Quaternion())).toBe(false);
+  });
+
+  it('24. 场景 8（集成）：已有 3D 笔迹时缩放 → 相机改变、笔迹世界坐标逐点不变、边界盒不重建', async () => {
+    const rig = await makeReadyRig();
+    // 先画一笔（右手捏合移动后松开提交；左手在远处张开静止）
+    let t = 1000;
+    for (let i = 0; i < 30; i++) {
+      t += 16.67;
+      rig.tick(
+        t,
+        makeOpenHandPx('Left', { x: 0.08 * VW, y: CY * VH }),
+        makeGestureHand('Right', { x: 420 + i * 4, y: 260 }, true)
+      );
+    }
+    for (let i = 0; i < 12; i++) {
+      t += 16.67;
+      rig.tick(
+        t,
+        makeOpenHandPx('Left', { x: 0.08 * VW, y: CY * VH }),
+        makeGestureHand('Right', { x: 540 + i * 2, y: 260 }, false)
+      );
+    }
+    const strokesMgr = (rig.controller as unknown as { spatialDrawing: { strokes: { all: ReadonlyArray<{ points: THREE.Vector3[] }> } } }).spatialDrawing.strokes;
+    expect(strokesMgr.all.length).toBe(1);
+    const pointsBefore = strokesMgr.all[0].points.map((p) => p.clone());
+    // 双手张开缩放（相机 dolly）
+    const callsBefore = rig.overlay.workspaceBoundsCalls.length;
+    const q0 = rig.overlay.lastFrameQuaternion!.clone();
+    runOpen(rig, [
+      ...seqHold(CENTER_L, CENTER_R, 300),
+      ...seqMove(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
+      ...seqHold(PULLED_L, PULLED_R, 500)
+    ], t + 100);
+    expect(rig.overlay.simCameraDistance).toBeLessThan(CAM_DIST - 1); // 相机确实缩放
+    // 笔迹世界坐标逐点不变（缩放只改观察视角）
+    expect(strokesMgr.all.length).toBe(1);
+    expect(strokesMgr.all[0].points.length).toBe(pointsBefore.length);
+    for (let i = 0; i < pointsBefore.length; i++) {
+      expect(strokesMgr.all[0].points[i].distanceTo(pointsBefore[i])).toBeLessThan(1e-9);
+    }
+    // 坐标系几何不受缩放影响（V2.5.1 不变量）
+    expect(rig.overlay.workspaceBoundsCalls.length).toBe(callsBefore);
+    expect(rig.overlay.lastFrameQuaternion!.equals(q0)).toBe(true);
+  });
+
+  it('25. grabSuppressed 能力保留：抑制新抓取、对已抓取拖动无影响', () => {
     const origin = { x: 400, y: 300 };
     const endpoints: Record<FrameAxis, { x: number; y: number } | null> = {
-      x: { x: origin.x + 60, y: origin.y },
-      y: { x: origin.x, y: origin.y - 60 },
-      z: { x: origin.x, y: origin.y }
+      x: { x: 460, y: 300 },
+      y: { x: 400, y: 240 },
+      z: { x: 400, y: 300 }
     };
-    const mid = { x: origin.x + 30, y: origin.y };
-    let t = 1;
+    const grab = new AxisGrabController();
     const input = (pinch: boolean, suppressed: boolean): AxisGrabInput => ({
       pinch,
-      thumb: { x: mid.x - 3, y: mid.y },
-      index: { x: mid.x + 3, y: mid.y },
+      thumb: { x: 427, y: 300 },
+      index: { x: 433, y: 300 },
       origin,
       endpoints,
       grabSuppressed: suppressed,
-      timeSec: (t += 1 / 60)
+      timeSec: 1
     });
-    const grab = new AxisGrabController();
-    const blocked = grab.update(input(true, true));
-    expect(blocked.justGrabbed).toBe(false);
-    const allowed = grab.update(input(true, false));
-    expect(allowed.justGrabbed).toBe(true);
-    expect(allowed.grabbedAxis).toBe('x');
+    let res = grab.update(input(true, true));
+    expect(res.justGrabbed).toBe(false);
+    res = grab.update(input(true, false));
+    expect(res.justGrabbed).toBe(true);
+    res = grab.update(input(true, true));
+    expect(res.grabbedAxis).toBe('x'); // 已抓取拖动不受 grabSuppressed 影响
   });
 
-  it('28. 全真实管线（BimanualGestureManager + 身份/状态机）：右手绘制循环零串扰、单次慢相位恰好一次缩放、保持零重复', async () => {
-    await makeReadyRig(); // DOM 垫片
-    const mgr = new BimanualGestureManager({
-      pinch: { startThreshold: 0.28, releaseThreshold: 0.42 },
-      graceMs: 350,
-      mirrorDisplay: false
-    });
-    const ctl = new HandZoomController();
-    let dist = 200;
-    let tMs = 10000;
-    const step = (left: DetectedHand | null, right: DetectedHand | null): void => {
-      tMs += 16.67;
-      const frame = {
-        hands: [left, right].filter((h): h is DetectedHand => h !== null),
-        stale: false,
-        heldMs: 0,
-        error: false,
-        timestamp: tMs
-      };
-      const st = mgr.update(frame);
-      // 与 V2Controller.tick 相同的握手口径：左手状态 + 轴交互标记（此仿真无抓轴）
-      const res = ctl.update({
-        hand: st.left.detected
-          ? { detected: true, heldMs: st.left.heldMs, landmarks: st.left.landmarks, handednessConfidence: st.left.handednessConfidence }
-          : null,
-        axisDragActive: false,
-        axisHover: false,
-        dtSec: 1 / 60,
-        timeSec: tMs / 1000,
-        videoAspect: VIDEO_W / VIDEO_H
-      });
-      if (res.zoomFactor !== 1) dist = Math.min(200 * CAMERA_MAX_FACTOR, Math.max(200 * CAMERA_MIN_FACTOR, dist * res.zoomFactor));
-    };
-    const runSeq = (frames: Array<{ d: number | null; withRight?: DetectedHand }>): void => {
-      for (const f of frames) {
-        step(
-          f.d === null ? null : makeZoomHand('Left', { x: 150, y: 400 }, f.d),
-          f.withRight ?? makeGestureHand('Right', { x: 460, y: 250 }, false)
-        );
-      }
-    };
-    // 阶段 1：左手静止张开 + 右手捏合/松开循环 10 次 → 0 缩放（身份/通道零串扰）
-    const rightDraw = (pinch: boolean, i: number): DetectedHand =>
-      makeGestureHand('Right', { x: 450 + i * 3, y: 250 }, pinch);
-    const phase1: Array<{ d: number | null; withRight?: DetectedHand }> = tickHold(SPREAD_D, 160);
-    for (let k = 0; k < 10; k++) {
-      for (let i = 0; i < 15; i++) phase1.push({ d: SPREAD_D, withRight: rightDraw(true, i) });
-      for (let i = 0; i < 15; i++) phase1.push({ d: SPREAD_D, withRight: rightDraw(false, i) });
-    }
-    runSeq(phase1);
-    expect(ctl.debugSnapshot().zoomCommandCount).toBe(0);
-    expect(dist).toBe(200);
-    // 阶段 2：慢速捏合 → 恰好一次 ZOOM_OUT（÷0.8 → 250）；保持捏合 10s → 无更多
-    runSeq([...tickRamp(SPREAD_D, PINCH_D, SLOW_MS), ...tickHold(PINCH_D, 10000)]);
-    expect(ctl.debugSnapshot().zoomCommandCount).toBe(1);
-    expect(Math.abs(dist - 250)).toBeLessThan(1e-6);
-    // 阶段 3：慢速张开 → 恰好一次 ZOOM_IN（×0.8 → 200）；保持张开 10s → 无更多
-    runSeq([...tickRamp(PINCH_D, SPREAD_D, SLOW_MS), ...tickHold(SPREAD_D, 10000)]);
-    expect(ctl.debugSnapshot().zoomCommandCount).toBe(2);
-    expect(Math.abs(dist - 200)).toBeLessThan(1e-6);
+  it('26. 场景 1+2（集成）：拉开 → 放大、压回 → 缩小，相机精确回到基准；静止段 0 额外缩放', async () => {
+    const rig = await makeReadyRig();
+    const t = runOpen(rig, [
+      ...seqHold(CENTER_L, CENTER_R, 300),
+      ...seqMove(CENTER_L, CENTER_R, PULLED_L, PULLED_R, 1200),
+      ...seqHold(PULLED_L, PULLED_R, 500),
+      ...seqMove(PULLED_L, PULLED_R, CENTER_L, CENTER_R, 1200),
+      ...seqHold(CENTER_L, CENTER_R, 700)
+    ], 1000);
+    // 距离回到基线附近（连续模型的往返闭合）
+    expect(Math.abs(rig.overlay.simCameraDistance - CAM_DIST)).toBeLessThan(3);
+    const before = rig.overlay.zoomCalls.length;
+    runOpen(rig, seqHold(CENTER_L, CENTER_R, 10000), t);
+    expect(rig.overlay.zoomCalls.length).toBe(before);
   });
 });
-
-// 诊断用：掌宽（aspect=1）
-function computePalmScale(l: NormalizedLandmark[]): number {
-  return Math.hypot(l[17].x - l[5].x, l[17].y - l[5].y);
-}

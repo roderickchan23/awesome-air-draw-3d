@@ -183,6 +183,12 @@ function angleBetween(a: THREE.Vector3, b: THREE.Vector3): number {
  *    之后继续跟手，避免恢复瞬间出现突兀的角度跳变；
  *  - 恢复瞬间若发现用户已松开捏合 → 直接释放。
  *
+ * V2.9 抓取时机细化（真实桌面会话审计）：
+ *  - 抓轴只在**捏合起始就在轴上**（捏合开始的那一帧命中某根轴）时成立；
+ *  - 已在外侧捏合的手再滑到轴上 **不再抢占**（否则缩放动作中段会被拖轴打断：
+ *    真实会话里 43.0s 在轴外捏合、45.6s 滑到轴上被抓起，导致随后的张开放大丢失）；
+ *  - 松开捏合后锁存清零，下一次捏合重新判定。
+ *
  * 纯逻辑，不依赖 DOM / WebGL，可直接单元测试。
  */
 export class AxisGrabController {
@@ -200,6 +206,10 @@ export class AxisGrabController {
   private lastTimeSec = 0;
   /** V2.4.3：最近一次释放的原因（诊断 / 测试）。 */
   private lastReleaseReason: AxisReleaseReason | null = null;
+  /** V2.9：上一帧捏合状态（检测捏合起始边沿）。 */
+  private prevPinch = false;
+  /** V2.9：本次捏合是否起始于轴上（抓轴仅在此情形下允许；松开捏合清零）。 */
+  private pinchOnAxis = false;
 
   constructor(config: Partial<AxisGrabConfig> = {}) {
     this.cfg = { ...DEFAULT_AXIS_GRAB_CONFIG, ...config };
@@ -239,6 +249,15 @@ export class AxisGrabController {
     return this.lastReleaseReason;
   }
 
+  /**
+   * V2.9：本次捏合是否起始于坐标轴上。
+   * 只有 true 时本次捏合才具备抓轴资格；缩放控制器用它区分「轴上捏合=抓轴」与
+   * 「外侧捏合后滑到轴上=仍在缩放」。
+   */
+  get pinchStartedOnAxis(): boolean {
+    return this.pinchOnAxis;
+  }
+
   /** 清空抓取状态（停止采集 / 重置跟踪时调用）。 */
   reset(): void {
     this.grabbed = null;
@@ -248,6 +267,8 @@ export class AxisGrabController {
     this.interruptedSinceSec = null;
     this.dragFilter.reset();
     this.lastReleaseReason = 'reset';
+    this.prevPinch = false;
+    this.pinchOnAxis = false;
   }
 
   /**
@@ -299,6 +320,15 @@ export class AxisGrabController {
       : null;
     this.hover = candidate;
     result.hoverAxis = candidate;
+
+    // V2.9：捏合起始锁存 —— 抓轴只在「捏合开始的那一帧捏合点就在轴上」时成立。
+    // 已在外侧捏合的手滑到轴上不再抢占（缩放中段保持手势连续性）。
+    if (!input.pinch) {
+      this.pinchOnAxis = false;
+    } else if (!this.prevPinch) {
+      this.pinchOnAxis = candidate !== null;
+    }
+    this.prevPinch = input.pinch;
 
     // --- 已抓住 ---
     // V2.4.3 语义：DRAGGING 状态只依赖「同一只手仍在跟踪 + 捏合仍在」，
@@ -361,8 +391,8 @@ export class AxisGrabController {
       return result;
     }
 
-    // --- 未抓住：捏合且指尖命中某根轴 → 开始抓取（缩放激活期间被抑制，V2.4.5） ---
-    if (input.pinch && candidate && mid && !input.grabSuppressed) {
+    // --- 未抓住：捏合起始于轴上且指尖命中某根轴 → 开始抓取（缩放激活期间被抑制，V2.4.5） ---
+    if (input.pinch && candidate && mid && this.pinchOnAxis && !input.grabSuppressed) {
       const r0 = dist2D(mid, input.origin);
       this.ballRadiusPx = Math.max(r0, this.cfg.minBallRadiusPx);
       this.dir = virtualBallDirection(mid, input.origin, this.ballRadiusPx);

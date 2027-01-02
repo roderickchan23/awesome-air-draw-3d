@@ -61,30 +61,43 @@ export interface HandTrackingDebug {
     videoWidth: number;
     videoHeight: number;
   };
-  /** V2.6：左手双指捏合缩放诊断（?debugHands=1）。 */
+  /** V2.10：双手距离缩放诊断（?debugHands=1）。 */
   zoom?: {
     pose: string;
+    /** 手势相位：IDLE / ZOOMING。 */
+    phase?: string;
+    /** 双手是否都张开且可信。 */
+    openBoth?: boolean;
+    bothOpen?: boolean;
+    separation?: number | null;
+    /** 激活基线距离（掌宽倍数）与进入时的缩放百分比。 */
+    initialSeparation?: number;
+    entryZoomPercent?: number;
+    /** 当前目标缩放百分比。 */
+    zoomPercent?: number;
+    activeMs?: number;
+    confirmMs?: number;
+    confirmNeedMs?: number;
+    lostMs?: number;
+    direction?: 'OUT' | 'IN' | null;
+    locked?: boolean;
+    lockElapsedMs?: number;
     rawPinchDistance: number;
     pinchDistance: number | null;
     motionMs: number;
-    /** V2.7：当前终点驻留确认已累计时长（ms）与是否在驻留确认中。 */
     dwellMs?: number;
-    arrivalPending?: boolean;
-    /** V2.7：配置的驻留确认时长（ms）。 */
-    dwellMsCfg?: number;
-    lastPhaseMs: number | null;
-    lastPhaseSlow: boolean | null;
+    lastPhaseMs?: number | null;
     event: string | null;
     zoomFactor: number;
     animating: boolean;
     palmScale: number;
     rejected: string | null;
-    pinchedEnter: number;
-    pinchedExit: number;
-    spreadEnter: number;
-    spreadExit: number;
-    slowPhaseMs: number;
-    step: number;
+    openFingerRatio?: number;
+    openMinExtended?: number;
+    sensitivity?: number;
+    smoothingAlpha?: number;
+    deadZoneRatio?: number;
+    step?: number;
     videoAspect: number;
     /** V2.5.1 防重复执行 + 相机/坐标系变换诊断（可选：替身测试环境可缺省）。 */
     gestureEventCount?: number;
@@ -146,31 +159,37 @@ export function formatHandTrackingDebug(d: HandTrackingDebug): string {
   }
   if (d.zoom) {
     const z = d.zoom;
+    const sep = z.separation !== null && z.separation !== undefined ? z.separation.toFixed(2) + 'pw' : '-';
     const pd = z.pinchDistance !== null && z.pinchDistance !== undefined ? z.pinchDistance.toFixed(3) : '-';
-    lines.push(`ZOOM DIAGNOSTICS (pinch-spread)`);
+    lines.push(`ZOOM DIAGNOSTICS (two-hand open-palm distance zoom)`);
     lines.push(
-      `  pose=${z.pose} motion=${Math.round(z.motionMs)}ms ` +
-      `dwell=${z.arrivalPending ? Math.round(z.dwellMs ?? 0) + 'ms/' + Math.round(z.dwellMsCfg ?? 0) + 'ms' : 'idle'} ` +
-      `rejected=${z.rejected ?? 'none'} ` +
-      `lastPhase=${z.lastPhaseMs !== null && z.lastPhaseMs !== undefined ? z.lastPhaseMs + 'ms' : '-'}` +
-      `${z.lastPhaseSlow === false ? '(fast/prep)' : z.lastPhaseSlow ? '(slow)' : ''}`
+      `  pose=${z.pose} phase=${z.phase ?? '-'} openBoth=${z.openBoth === undefined ? '-' : z.openBoth ? 'YES' : 'no'} ` +
+      `rejected=${z.rejected ?? 'none'}`
     );
     lines.push(
-      `  pinchDistance d=${pd} (raw=${z.rawPinchDistance.toFixed(3)}; 原始值计时，无滤波) ` +
-      `(pinched<=${z.pinchedEnter.toFixed(2)} exit>${z.pinchedExit.toFixed(2)} ` +
-      `spread>=${z.spreadEnter.toFixed(2)} exit<${z.spreadExit.toFixed(2)} ` +
-      `slow>=${Math.round(z.slowPhaseMs)}ms dwell>=${Math.round(z.dwellMsCfg ?? 0)}ms step=${z.step.toFixed(2)})`
+      `  separation=${sep} initial=${z.initialSeparation !== undefined ? z.initialSeparation.toFixed(2) + 'pw' : '-'} ` +
+      `entry=${z.entryZoomPercent !== undefined ? Math.round(z.entryZoomPercent) + '%' : '-'} ` +
+      `target=${z.zoomPercent !== undefined ? Math.round(z.zoomPercent) + '%' : '-'} ` +
+      `frameFactor=${z.zoomFactor === 1 ? '1' : z.zoomFactor.toFixed(4)}`
     );
     lines.push(
-      `  sequenceId=${z.transitionSeq ?? '-'} lastProcessed=${z.lastProcessedSequenceId ?? '-'} ` +
-      `gestureEvents=${z.gestureEventCount ?? '-'} zoomCommands=${z.zoomCommandCount ?? '-'} ` +
-      `animation=${z.animating ? 'ACTIVE' : 'IDLE'} lastEvent=${z.event ?? 'none'}`
+      `  active=${Math.round(z.motionMs)}ms confirm=${z.confirmMs ?? 0}/${z.confirmNeedMs ?? '-'}ms ` +
+      `lostGrace=${z.lostMs ?? 0}ms`
+    );
+    lines.push(
+      `  thresholds: open fingerRatio>=${z.openFingerRatio ?? '-'} extCount>=${z.openMinExtended ?? '-'} ` +
+      `sensitivity=${z.sensitivity ?? '-'} smoothing=${z.smoothingAlpha ?? '-'} ` +
+      `deadZone=${z.deadZoneRatio !== undefined ? Math.round(z.deadZoneRatio * 100) + '%' : '-'}`
+    );
+    lines.push(
+      `  left pinch d=${pd} (raw=${z.rawPinchDistance.toFixed(3)}; diagnostic only) ` +
+      `palmScale=${z.palmScale.toFixed(3)}`
     );
     if (z.cameraDistance !== undefined || z.cameraZoomPercent !== undefined) {
       lines.push(
         `  camera: distance=${z.cameraDistance !== null && z.cameraDistance !== undefined ? z.cameraDistance.toFixed(1) : '-'} ` +
         `zoom=${z.cameraZoomPercent !== null && z.cameraZoomPercent !== undefined ? Math.round(z.cameraZoomPercent) + '%' : '-'} ` +
-        `source=${z.event ? 'GESTURE' : 'NONE'}`
+        `source=${z.pose === 'ACTIVE' ? 'TWO_HAND_DISTANCE' : 'NONE'}`
       );
     }
     if (z.boxDimensions || z.gizmoScale) {

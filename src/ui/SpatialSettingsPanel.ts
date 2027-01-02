@@ -14,23 +14,14 @@ export interface SpatialSettings {
   showSmoothedStroke: boolean;
   /** V2.4.3：摄像头画面上的白色淡化遮罩不透明度（%，0 = 关闭，最大 80）。 */
   backgroundMaskOpacity: number;
-  /** V2.6：左手双指捏合缩放开关（捏合后慢慢张开=放大 / 慢慢捏合=缩小，快速相位是准备动作）。 */
+  /** V2.10：双手距离缩放开关（双手张开手掌：向外拉开=放大 / 向内压=缩小，连续控制；捏合绘画/抓轴时不参与）。 */
   handZoomEnabled: boolean;
-  /** V2.6：每次手势的缩放步长（0.20 = 放大 20% / 缩小 ÷0.8 可还原）。 */
-  handZoomStep: number;
-  /** V2.6：捏合判定阈值（归一化拇指-食指间距 ≤ 该值判 PINCHED，与抓轴捏合同口径 0.28）。 */
-  handZoomPinchedThreshold: number;
-  /** V2.6：张开判定阈值（≥ 该值判 SPREAD）。 */
-  handZoomSpreadThreshold: number;
-  /** V2.6/V2.7：慢速相位阈值（ms）：相位带内穿越时长（按原始间距计时）≥ 该值为有意缩放，
-   *  < 该值为快速准备动作。默认 400ms（实拍自然动作带内穿越多为 30–130ms）。 */
-  handZoomSlowPhaseMs: number;
-  /** V2.7：终点驻留确认（ms）：慢速相位到达对侧姿态后需稳住该时长才触发（先站稳再缩放）。 */
-  handZoomDwellMs: number;
-  /** V2.6：事件冷却（ms）。 */
-  handZoomCooldownMs: number;
-  /** V2.6：单次缩放动画时长（ms）。 */
-  handZoomAnimMs: number;
+  /** 缩放灵敏度：targetPercent = entry × (distance/initial)^sensitivity。默认 1.0。 */
+  handZoomSensitivity: number;
+  /** 掌心距离平滑系数（时间归一化 60fps 基准 alpha，越大越跟手）。默认 0.30。 */
+  handZoomSmoothing: number;
+  /** 死区：双手距离变化 < N% 不响应（防手部自然抖动）。默认 2%。 */
+  handZoomDeadZonePct: number;
 }
 
 export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
@@ -47,13 +38,9 @@ export const DEFAULT_SPATIAL_SETTINGS: SpatialSettings = {
   showSmoothedStroke: true,
   backgroundMaskOpacity: 30,
   handZoomEnabled: true,
-  handZoomStep: 0.20,
-  handZoomPinchedThreshold: 0.28,
-  handZoomSpreadThreshold: 0.80,
-  handZoomSlowPhaseMs: 400,
-  handZoomDwellMs: 200,
-  handZoomCooldownMs: 350,
-  handZoomAnimMs: 250
+  handZoomSensitivity: 1.0,
+  handZoomSmoothing: 0.30,
+  handZoomDeadZonePct: 2
 };
 
 export type SpatialSettingsAction =
@@ -82,8 +69,7 @@ const TEMPLATE = `
 </div>
 <div class="report-box" id="calibrationReport">未标定</div>
 <label class="field"><span>背景淡化 <b id="bgMaskLabel">30%</b></span><input type="range" min="0" max="80" step="5" data-s="backgroundMaskOpacity" /></label>
-<label class="check-row"><input type="checkbox" data-s="handZoomEnabled" /> 左手捏合缩放（捏合后慢慢张开=放大 / 慢慢捏合=缩小；快速捏合=准备；碰到坐标轴=抓轴）</label>
-<label class="field"><span>每次缩放步长（0.2 = 20%）</span><input type="number" step="0.05" min="0.05" max="0.5" data-s="handZoomStep" /></label>
+<label class="check-row"><input type="checkbox" data-s="handZoomEnabled" /> 双手距离缩放（双手张开手掌：向外拉开=放大 / 向内压=缩小，连续控制；捏合绘画/抓轴时不参与）</label>
 <label class="field"><span>管状直径 (mm)</span><input type="number" step="0.2" min="0.5" max="20" data-s="tubeDiameterMm" /></label>
 <label class="field"><span>平滑强度 <b id="spSmoothLabel">35%</b></span><input type="range" min="0" max="100" step="1" data-s="smoothingLevel" /></label>
 <details class="adv-details">
@@ -99,13 +85,10 @@ const TEMPLATE = `
   <label class="field"><span>圆周分段</span><input type="number" step="1" min="4" max="24" data-s="radialSegments" /></label>
   <label class="check"><input type="checkbox" data-s="showOriginalStroke" /> <span>显示原始空间轨迹</span></label>
   <label class="check"><input type="checkbox" data-s="showSmoothedStroke" /> <span>显示平滑后轨迹</span></label>
-  <h3>捏合缩放（高级）</h3>
-  <label class="field"><span>捏合判定阈值（≤）</span><input type="number" step="0.01" min="0.1" max="0.5" data-s="handZoomPinchedThreshold" /></label>
-  <label class="field"><span>张开判定阈值（≥）</span><input type="number" step="0.05" min="0.5" max="1.5" data-s="handZoomSpreadThreshold" /></label>
-  <label class="field"><span>慢速相位阈值 (ms)</span><input type="number" step="10" min="100" max="2000" data-s="handZoomSlowPhaseMs" /></label>
-  <label class="field"><span>终点驻留确认 (ms)</span><input type="number" step="10" min="0" max="1000" data-s="handZoomDwellMs" /></label>
-  <label class="field"><span>事件冷却 (ms)</span><input type="number" step="10" min="100" max="2000" data-s="handZoomCooldownMs" /></label>
-  <label class="field"><span>缩放动画时长 (ms)</span><input type="number" step="10" min="80" max="1000" data-s="handZoomAnimMs" /></label>
+  <h3>双手距离缩放（高级）</h3>
+  <label class="field"><span>缩放灵敏度（距离比的幂指数）</span><input type="number" step="0.1" min="0.2" max="3" data-s="handZoomSensitivity" /></label>
+  <label class="field"><span>平滑系数（0.05–0.8，越大越跟手）</span><input type="number" step="0.05" min="0.05" max="0.8" data-s="handZoomSmoothing" /></label>
+  <label class="field"><span>死区：距离变化 (%) 低于不响应</span><input type="number" step="0.5" min="0" max="10" data-s="handZoomDeadZonePct" /></label>
   <p class="plain-hint">输出为「空间曲线实体 Spatial Curve Model」，具有真实管状直径与封闭端盖；不同于二维拉伸实体。</p>
 </details>
 `;

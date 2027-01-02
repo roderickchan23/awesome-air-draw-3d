@@ -2,6 +2,48 @@
 
 本项目采用「V主版本.次版本」编号，每个版本对应一份根目录交付报告（`V*.md`）。
 
+## V2.10 — 双手距离缩放（Two-Hand Open-Palm Distance Zoom，连续视口控制；移除捏合缩放触发）
+
+**依据**：用户规格书——双手张开手掌、以双手掌心距离**连续**控制缩放（向外拉开=放大 / 向内压=缩小）；不再使用左手捏合作为缩放触发；缩放只改相机视角、绝不动已画笔迹。
+
+- **核心模型**（`src/spatial/HandZoomController.ts` 全量重写）：掌心 = landmark `[0,5,9,13,17]` 均值；双手都张开（5 组指尖/指节到掌心距离比 ≥1.12 中至少 4 组伸直 + GestureDetector 未捏合）持续 ≥0.08s → 进入缩放模式并记录 `initialSeparation`（掌心距，掌宽单位）与 `entryZoomPercent`（当前缩放百分比）；期间 `target = entry × (distance/initial)^sensitivity`（默认灵敏度 1.0）连续控制；任一手捏合/握拳/离开/跟踪丢失持续 ≥0.18s → 退出；重新张开时重新校准基线（无跳变）。抓轴拖动中立即复位（轴优先）。
+- **稳定性机制**（规格要求全落地）：激活确认（0.08s ≈ 连续 3 帧）、退出容差（0.18s ≈ 丢失 2–3 帧）、距离低通平滑（时间归一化 α=0.30@60fps，规格建议 0.15–0.25 区间附近）、死区（距离变化 <2% 不响应）、夹紧（缩放百分比限制在相机距离安全域 [45.5%, 285.7%]，与 overlay 夹紧一致）、基线重校准。
+- **zoomFactor 语义**：本帧相机**距离乘子** = 当前实际百分比 ÷ 目标百分比（与 overlay.zoomByFactor 一致）；overlay 夹紧距离时该比值自纠正。
+- **双手缩放激活期间抑制右手绘画**（规格要求）：`V2Controller.tick` 在缩放 ACTIVE（含退出容差窗口）时以「右手未捏合」进入自由/平面绘画管线 → 进行中笔画自然收笔、不新起笔；退出后绘画恢复。
+- **移除捏合缩放**：V2.6–V2.9 的捏合-张开手势、慢速阈值、驻留确认、步长、冷却全部退役；`AxisGrabController` 的抓取锁存（捏合起始于轴上才抓轴）保留，服务于抓轴本身。设置面板改为：灵敏度 / 平滑系数 / 死区；`?debugHands=1` 的 ZOOM DIAGNOSTICS 同步更新。
+- **会话记录 / 回放兼容**：schema 仍为 v2；`separationPalmWidths`/`bothHandsOpen`/`currentPose('ACTIVE')`/`currentPhase('ZOOMING')` 记录连续缩放；离散事件字段恒 0/null；摘要新增 `zoomActivations` / `zoomActiveFrames`；校准读数恒 NOT_EVALUATED（无速度阈值可标定）。回放传入回放侧缩放百分比，逐帧重现相机轨迹（camera-state 比对覆盖全连续过程）。
+- **真实会话审计（Session 001 复算）**：新模型在该 48s 会话上激活 10 次，全部落在自然的双手张开时段（6–7s / 9.8–15.3s / 17.6–19.5s / 24.4–25.7s / 41.5–43.1s）；捏合、绘画、拖轴时段零缩放。注意：连续模型下任何「双手张开时的移动」都会缩放（与手机双指缩放同理）——该会话的张开期移动为无意动作，会带来相机漂移（100%→63.6% 宽幅往返），实机上有意使用时即为正常操作。
+- **测试**：**257/257**（57 suites；HandZoom 重写 26 项 = 规格 8 场景 + 激活/退出/基线/死区/平滑/夹紧/灵敏度/帧率无关/交叉 + 真实 V2Controller 集成 7 项（缩放抑制绘画 / 轴优先 / 笔迹世界坐标逐点不变 / 边界盒不变量）；ZoomSession 17 项适配连续模型）；tsc 0 错；build PASS；记录器浏览器 E2E 17/17 PASS（录制→导出→页面内回放 MATCH）；v232 E2E 全绿（STL 导出不变）。**真实双手缩放手感：NOT TESTED**（待实机验证）。未 commit/push。
+
+## V2.9 — 捏合缩放判定模型按真实桌面会话数据重做（全行程测速 + 准备捏合后张开即放大 + 抓取锁存）
+
+**依据**：真实桌面摄像头会话 Session 001（`V2.8-Real-Desktop-Session-001-Analysis.md`）——V2.7 判定在该会话识别 0 次（用户标 4 次漏识别）；阈值本身合适（捏合簇中位 0.172 / 张开簇中位 1.587，间隔 0.79），问题在时间判定与轴优先。经确认后按 §7 候选规则实施。
+
+- **收拢（缩小）改为全行程测速**：`T_close` = d 离开张开区（<0.80）→ 到达捏合（≤0.28）的时长；≥ `slowCloseSec`（默认 **0.45s**）且捏合位驻留 ≥0.2s → 一次 `ZOOM_OUT`（÷0.8 可还原）；< 0.45s → **快速准备捏合**（不缩小）。真实会话实测自然快捏 70–290ms、慢捏把 d 缓降到 0.77 仍未进带；旧版「带内 0.40↔0.80 穿越 ≥400ms」在真实手部动作中不可达（真实穿越永远 20–290ms）。
+- **放大改为「准备捏合后的张开」**：不再要求「张开也慢」；到达张开位（≥0.80）并驻留 ≥0.2s → 一次 `ZOOM_IN`（×0.8）。慢速捏合（已缩小）之后的张开只复位、不放大（保留连续慢速捏合连续缩小）。驻留确认（200ms）继续拦截「扫过极端姿势不停留」的自然动作。
+- **轴优先细化（抓取锁存）**：`AxisGrabController` 只在**捏合起始就在轴上**（捏合开始的那一帧命中某轴）时抓取；已在外侧捏合的手滑到轴上不再抢占（会话中 43.0s 轴外捏合 → 45.6s 滑到轴上被抓起，随后 49.0s 张开放大被吞）。`V2Controller` 传给缩放控制器的 `axisHover` 仅在抓取锁存成立时为 true；轴上捏合/收拢终点压在轴上 → 复位不缩放（保持）。
+- **参数与设置**：`HandZoomConfig.pinchedExit/spreadExit/slowPhaseSec` 移除，新增 `slowCloseSec`（默认 0.45）；设置面板字段 `handZoomSlowCloseMs`（默认 450ms，标签「慢速捏合阈值 (ms，全行程)」）；`?debugHands=1` 的 ZOOM DIAGNOSTICS 同步为 `slowClose>=450ms`。
+- **回放报告修复**：`ZoomSessionReplay.report()` 此前把汇总类差异（event-count / command-count）拼在逐帧明细（上限 8 条）之后又被 `slice(0,8)` 截掉 → 逐帧差异达到上限时事件/命令不匹配会被隐藏；现汇总差异始终保留（仅逐帧明细限 8 条）。新增回归测试 16。
+- **真实会话复算（生产回放管线）**：1942 帧回放产生 **3 次 ZOOM_IN**（8.76s / 22.51s / 24.57s，对应 3 次「快速捏合→保持→张开」；相机 100%→195.3%，3×0.8）；静止/非捏合时段 0 事件；第 4 次（轴外捏合→滑到轴上→张开）在离线候选仿真（含抓取锁存）中于 49.18s 触发，集成测试 24b 验证同场景在新代码下放大一次。旧录制（V2.7 录制的 `axisDragActive` 标志）回放报 MISMATCH 属预期（算法版本变更）。
+- **测试**：264 → **270/270**（HandZoom 34 → 39 项：全行程阈值边界 1000ms/800ms、真实会话模式、驻留未满足、慢速捏合终点不停留、抓取锁存、轴外捏合滑轴集成；ZoomSession 回放报告汇总差异保留）；tsc 0 错；build PASS；v232 E2E 全绿；记录器浏览器 E2E 17/17 PASS；版本徽标 `v2.9.0`。详见 `V2.9-Gesture-Zoom-Real-Data-Fix-Report.md`。未 commit/push。
+
+## V2.8 — 桌面摄像头可靠性工具链：缩放会话记录 / 本地导出 / 生产管线回放 + CI 动作升级
+
+**目标**：把手势缩放的「验证」从手机视频 / 合成数据升级为**可采集、可导出、可回放、可审计**的真实桌面摄像头证据链。V2.8 **不改动任何生产手势阈值**（V2.7 判定逻辑保持不变）。
+
+- **实时诊断记录器**（`src/diagnostics/ZoomSessionRecorder.ts` + `src/diagnostics/ZoomSession.ts`）：`?debugHands=1&recordZoom=1` 时在空间画布创建面板（`src/ui/ZoomSessionPanel.ts`）；显式 **START** 才采集（默认关闭时零写入、零 UI）。逐**推理帧**记录：生产帧处理时间戳 + 推理帧时间戳 + 实际 dt、`videoAspect`、帧级 `stale/heldMs/error`、宽限期合并后的 `inferenceHands`（21 归一化 landmark / 置信度 / 手性）、解析后左右手状态（landmarks/confidence/detected/tracking/pinching/pinchNormalizedDistance/boundingBox/palmScale，丢失一律 null）、`rawPinchDistance`（`filteredPinchDistance` 如实为 null，V2.7 无 EMA）、pose/phase/phaseDurationMs/endpointDwellMs/lastCompletedPhaseMs、validFrame/rejectedReason、axisHover/axisDragActive、事件/命令计数、animationActive、cameraZoomFactor、cameraZoomPercent。上限 20000 帧 / 300 秒（80% 提示、到顶自动停止）。支持「标记：误触发 / 漏识别」。
+- **本地导出**：`EXPORT JSON`（`zoom-session-YYYYMMDD-HHMMSS.json`，`schemaVersion: 1` + 元数据 + 事件 + 命令 + 标记 + 摘要 + 全部帧；配置快照随文件保存以复现生产管线）与 `EXPORT CSV`（一帧一行、32 列）。全程 Blob 本地下载，无任何网络请求；不保存图像/音频/设备 ID。`<video>` 元数据晚就绪时（`videoWidth=0`）在记录过程中只补空缺实测值。
+- **生产管线回放**（`src/diagnostics/ZoomSessionReplay.ts`）：录制 JSON → 重建 `BimanualFrame` → 生产 `BimanualGestureManager`（身份 + GestureDetector 捏合，按录制配置快照重建）→ 生产 `HandZoomController`（原始时间戳 / 原始 dt / 原始画幅 / 录制轴标志）→ 命令日志（与 overlay 相同的夹紧）→ 逐帧比对录制的手部状态 / 原始间距 / pose / 相机百分比与事件、命令序列；差异归类并输出 MATCH / MISMATCH。支持 0.5x/1x/2x、暂停/恢复、单帧步进、当前帧号；**速度只改喂帧节奏，不改送入生产逻辑的时间**（结果一致有测试覆盖）。
+- **分析摘要**：帧数 / 时长 / 实测推理 FPS / 有效左手帧 / 丢失帧 / 丢手边界次数 / 手势候选 / 已接受放大·缩小 / 拒绝原因分组 / 标记计数 / 掌宽与间距的 mean·median·stdDev·p10·p90·min·max；**校准只读读数**（稳态姿势簇、separation、verdict，每簇需 ≥30 样本，`applied: false`）——因无桌面摄像头数据，**V2.8 不应用任何校准、不改默认阈值**。
+- **HandZoomController 仅加只读诊断**：`HandZoomUpdateResult.phase`（`IDLE/OPENING/CLOSING/DWELL`）、`debugSnapshot().phase`、`getConfig()`；判定行为未变。
+- **几何不变量回归**（`tests/GeometryInvariants.test.ts`）：用**真实 THREE 对象**（Scene / PerspectiveCamera / Box3Helper / Quaternion）与真实 `CameraOverlayWorkspace` 方法验证：缩放只改 `camera.position.z`，边界盒尺寸 / gizmo 缩放 / 朝向 / 世界边长不变；轴旋转时 gizmo 与边界盒刚性同转；已存在笔画 Mesh 的世界矩阵不受缩放影响。
+- **CI 维护**：`.github/workflows/pages.yml` 升级到 node24 运行时的 action 主版本——`actions/checkout@v7`(v7.0.1)、`actions/setup-node@v7`(v7.1.0)、`actions/configure-pages@v6`(v6.0.0)、`actions/upload-pages-artifact@v5`(v5.0.1, composite)、`actions/deploy-pages@v5`(v5.0.1)；项目构建 Node 从 `20` 改为 `'22'`（与 README 已验证的 22.23.4 一致；Actions 内部 node24 与项目 Node 版本无关）。
+- **版本标签统一**：新增单一权威来源 `src/version.ts`（`APP_VERSION = '2.8.0'`），`main.ts` 启动时写入 `.brand-sub`；`index.html` 静态文本同步为 `v2.8.0`（修正此前 `v2.4.5` 的过期标签）。`package.json` 的 `version` 仅为 npm 包元数据，不参与 UI 发布版本。
+- **测试**：245 → **263/263**（新增 `tests/ZoomSession.test.ts` 15 项 + `tests/GeometryInvariants.test.ts` 3 项：记录器状态/上限/元数据补全/JSON·CSV/解析校验、统计与校准只读读数、真实 `V2Controller.tick()` 记录→导出→回放 MATCH、左手丢失帧保留、回放速度/暂停/单帧一致、篡改检出、正常应用不被干扰）；tsc 0 错；build PASS；既有浏览器 E2E（v232）全绿；**V2.8 浏览器 E2E**（`output/v28-check/zoom_recorder_e2e.mjs`）17 项全 PASS（默认 URL 无面板、`recordZoom=1` 面板、START/STOP/标记、JSON/CSV 真实下载落盘、页面内加载回放 MATCH、0 console error）。
+- **真实桌面会话审计（Session 001，`V2.8-Real-Desktop-Session-001-Analysis.md`）**：用户交付首份真实桌面摄像头会话（48.0s / 1942 帧 / 640×480 / 实测 40.4fps）。生产管线回放审计：`rawPinchDistance`/pose/事件/相机状态逐帧一致（0 差异），仅开头 27 帧（0.67s）平滑捏合距离因回放冷启动与实机历史状态不同而差异（已在报告说明）。识别结果 0 次（用户标 4 次漏识别）：根因是 V2.7「窄带内慢速 ≥400ms」在真实手部动作中不可达（实测带内穿越 20–290ms；慢动作停在 0.77 未进带），且轴交互抢占 24.5% 帧 / 拖轴 11.1s（左捏合中点与 +X 轴投影区重叠）。阈值校准读数：捏合簇 median 0.172/p90 0.214、张开簇 median 1.587/p10 1.005、separation 0.791 → **阈值合适、无需改**。报告给出候选规则离线模拟（全行程测速 + 准备捏合后张开即放大 + 轴仅捏合起始于轴上时抓取 → 本会话 4 次放大/0 静止误触）待用户确认，**未改生产判定**。
+- **V2.8.1 标注修复**：`recordZoomFrame` 的 `rejectedReason` 在轴交互导致缩放让位时误标为 `hand-lost`（本会话 449 帧拖轴被误标）→ 现区分 `axis-drag` / `axis-hover-pinch`；新增真实 `tick` 抓轴回归测试（全套 263 → **264/264**）。
+- **未完成的真实设备验证**：`REAL DESKTOP WEBCAM VALIDATION: NOT TESTED`（仅 1 个会话 / 单一条件，未达验收数据集要求，且当前判定在真实桌面识别率 0%；详见会话分析报告）；GitHub Pages 未重新部署（未 commit/push）。详见 `V2.8-Desktop-Webcam-Reliability-Report.md`、`V2.8-Real-Desktop-Session-001-Analysis.md` 与 `docs/ZOOM-SESSION-RECORDING-GUIDE.md`。
+
 ## V2.7 — 捏合缩放防误触（原始间距计时 + 慢速阈值 400ms + 终点驻留确认 200ms）
 
 **实机反馈**：「太过灵敏，所有动作都识别到了」。

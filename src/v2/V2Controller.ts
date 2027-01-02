@@ -32,6 +32,20 @@ import { SpatialStrokeEditor } from '../spatial/SpatialStrokeEditor';
 import { smoothSpatialStroke } from '../spatial/SpatialSmoothing';
 import { downloadStl, generateStlFilename, type StlGroupExportResult } from '../export/STLExporterManager';
 import type { AppSettings, Point2D } from '../utils/Constants';
+import type { BimanualFrame } from '../camera/BimanualTypes';
+import { ZoomSessionRecorder } from '../diagnostics/ZoomSessionRecorder';
+import { ZoomSessionReplayer } from '../diagnostics/ZoomSessionReplay';
+import {
+  parseZoomSession,
+  type RecordedHandFrame,
+  type RecordedHandedness,
+  type RecordedInferenceHand,
+  type RecordedRole,
+  type ZoomFrameRecord,
+  type ZoomSessionConfigSnapshot,
+  type ZoomSessionSource
+} from '../diagnostics/ZoomSession';
+import { ZoomSessionPanel, downloadTextFile } from '../ui/ZoomSessionPanel';
 
 export type AppMode = 'sketch' | 'spatial' | 'model';
 
@@ -167,6 +181,16 @@ export class V2Controller {
   private lastRawHands: Array<{ handedness: string; score: number; wrist: { x: number; y: number } }> = [];
   private lastRawTimestamp = 0;
   private disposed = false;
+  // ---------------- V2.8 缩放会话记录 / 导出 / 回放（?recordZoom=1） ----------------
+  /** 纯逻辑记录器：始终存在但只在用户显式 START 后写入（正常应用不受影响）。 */
+  private readonly zoomRecorder = new ZoomSessionRecorder();
+  /** 仅当 URL 带 ?recordZoom=1 时才创建记录 / 回放面板。 */
+  private readonly zoomRecorderEnabled: boolean;
+  private zoomRecorderPanel: ZoomSessionPanel | null = null;
+  private zoomReplayer: ZoomSessionReplayer | null = null;
+  private zoomReplayFileName = '';
+  private zoomReplayError: string | null = null;
+  private lastZoomUiTs = 0;
 
   constructor(private readonly host: V2Host, options: { overlayFactory?: () => CameraOverlayWorkspace } = {}) {
     this.overlayFactory = options.overlayFactory;
@@ -174,6 +198,9 @@ export class V2Controller {
     this.handDebugEnabled =
       typeof location !== 'undefined' &&
       new URLSearchParams(location.search).get('debugHands') === '1';
+    this.zoomRecorderEnabled =
+      typeof location !== 'undefined' &&
+      new URLSearchParams(location.search).get('recordZoom') === '1';
     const settings = host.getSettings();
     this.bimanual = new BimanualGestureManager({
       pinch: {
@@ -413,6 +440,28 @@ export class V2Controller {
       this.handDebugEl.className = 'hand-debug-panel';
       this.handDebugEl.textContent = '[HAND DEBUG] 等待手部数据…';
       byId('spatialViewport').appendChild(this.handDebugEl);
+    }
+    // V2.8：缩放会话记录 / 回放面板（?debugHands=1&recordZoom=1）。
+    if (this.zoomRecorderEnabled && !this.zoomRecorderPanel) {
+      this.zoomRecorderPanel = new ZoomSessionPanel(byId('spatialViewport'), {
+        onStart: (opts) => this.startZoomRecording(opts),
+        onStop: () => this.stopZoomRecording(),
+        onExportJson: () => { this.exportZoomRecording('json'); },
+        onExportCsv: () => { this.exportZoomRecording('csv'); },
+        onMark: (kind) => { this.zoomRecorder.mark(kind); this.refreshZoomRecorderPanel(); },
+        onLoadJson: (text, name) => { this.loadZoomReplay(text, name); },
+        onToggleReplay: () => {
+          const r = this.zoomReplayer;
+          if (!r) return;
+          if (!r.isPlaying && r.finished) r.reset();
+          r.togglePlay();
+          this.refreshZoomRecorderPanel();
+        },
+        onStepReplay: () => { this.zoomReplayer?.step(); this.refreshZoomRecorderPanel(); },
+        onResetReplay: () => { this.zoomReplayer?.reset(); this.refreshZoomRecorderPanel(); },
+        onSpeedChange: (speed) => { this.zoomReplayer?.setSpeed(speed); }
+      });
+      this.refreshZoomRecorderPanel();
     }
     this.strokeEditor = new SpatialStrokeEditor(this.overlay.scene, this.strokeDoc);
     if (import.meta.env?.DEV) {
@@ -1214,43 +1263,22 @@ export class V2Controller {
       // V2.4.3：背景淡化 0~80% → 遮罩不透明度 0~0.8（纯视觉层，不影响推理输入）。
       this.overlay?.setMaskOpacity(this.spatialSettings.backgroundMaskOpacity / 100);
     }
-    if (key === 'handZoomStep' || key === 'handZoomPinchedThreshold' || key === 'handZoomSpreadThreshold' ||
-        key === 'handZoomSlowPhaseMs' || key === 'handZoomDwellMs' || key === 'handZoomCooldownMs' ||
-        key === 'handZoomAnimMs') {
-      // V2.6：捏合缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
+    if (key === 'handZoomSensitivity' || key === 'handZoomSmoothing' || key === 'handZoomDeadZonePct') {
+      // V2.10：双手距离缩放参数（范围由输入框 min/max 与本处夹紧双保险）。
       const s = this.spatialSettings;
-      const step = Number.isFinite(s.handZoomStep) ? Math.min(0.5, Math.max(0.05, s.handZoomStep)) : 0.20;
-      s.handZoomStep = step;
-      const pinched = Number.isFinite(s.handZoomPinchedThreshold)
-        ? Math.min(0.5, Math.max(0.1, s.handZoomPinchedThreshold)) : 0.28;
-      s.handZoomPinchedThreshold = pinched;
-      const spread = Number.isFinite(s.handZoomSpreadThreshold)
-        ? Math.min(1.5, Math.max(pinched + 0.3, s.handZoomSpreadThreshold)) : 0.80;
-      s.handZoomSpreadThreshold = spread;
-      const pinchedExit = pinched + 0.12;
-      const spreadExit = Math.max(pinched + 0.15, spread - 0.15);
-      const slowMs = Number.isFinite(s.handZoomSlowPhaseMs)
-        ? Math.min(2000, Math.max(100, s.handZoomSlowPhaseMs)) : 400;
-      s.handZoomSlowPhaseMs = slowMs;
-      const dwellMs = Number.isFinite(s.handZoomDwellMs)
-        ? Math.min(1000, Math.max(0, s.handZoomDwellMs)) : 200;
-      s.handZoomDwellMs = dwellMs;
-      const cooldownMs = Number.isFinite(s.handZoomCooldownMs)
-        ? Math.min(2000, Math.max(100, s.handZoomCooldownMs)) : 350;
-      s.handZoomCooldownMs = cooldownMs;
-      const animMs = Number.isFinite(s.handZoomAnimMs)
-        ? Math.min(1000, Math.max(80, s.handZoomAnimMs)) : 250;
-      s.handZoomAnimMs = animMs;
+      const sensitivity = Number.isFinite(s.handZoomSensitivity)
+        ? Math.min(3, Math.max(0.2, s.handZoomSensitivity)) : 1.0;
+      s.handZoomSensitivity = sensitivity;
+      const smoothing = Number.isFinite(s.handZoomSmoothing)
+        ? Math.min(0.8, Math.max(0.05, s.handZoomSmoothing)) : 0.30;
+      s.handZoomSmoothing = smoothing;
+      const deadZonePct = Number.isFinite(s.handZoomDeadZonePct)
+        ? Math.min(10, Math.max(0, s.handZoomDeadZonePct)) : 2;
+      s.handZoomDeadZonePct = deadZonePct;
       this.handZoom.configure({
-        step,
-        pinchedEnter: pinched,
-        pinchedExit,
-        spreadEnter: spread,
-        spreadExit,
-        slowPhaseSec: slowMs / 1000,
-        arrivalDwellSec: dwellMs / 1000,
-        cooldownSec: cooldownMs / 1000,
-        animationSec: animMs / 1000
+        sensitivity,
+        smoothingAlpha: smoothing,
+        deadZoneRatio: deadZonePct / 100
       });
     }
     if (key === 'handZoomEnabled') {
@@ -1746,33 +1774,56 @@ export class V2Controller {
         }
         // 左手：拇指+食指捏住 X / Y / Z 轴拖动 → 相对旋转坐标系（原点锁定，三轴整体联动）
         controllerStatus = this.updateAxisGrab(left, overlay, now);
-        // V2.6 左手双指捏合缩放（pinch-spread，轴优先）：捏合后再决定方向——
-        // 慢慢张开 = 放大一次；慢慢捏合 = 缩小一次；快速相位是准备动作不触发。
-        // 碰到坐标轴（拖轴中 / 捏合点压在轴上）= 操作坐标轴，手势状态机复位。
-        // 手保持不动 → zoomFactor 恒为 1，相机绝不移动。仅视口操作。
+        // V2.10 双手距离缩放（Two-Hand Open-Palm Distance Zoom，连续控制；仅视口操作）：
+        //  · 摄像头同时检测到两只手且都张开（Open Palm，不捏合）→ 持续 0.08s 进入缩放模式，
+        //    记录 initialSeparation（掌心距离）与 entryZoomPercent（当前缩放百分比）；
+        //  · 期间连续控制：双手向外拉开 → 放大；向内压 → 缩小；
+        //    targetPercent = entry × (distance/initial)^sensitivity（平滑 + 2% 死区 + 夹紧）；
+        //  · 任一手捏合/握拳/离开 → 退出（0.18s 容差防闪烁），重新张开时重新校准基线。
+        //  · 右手捏合绘画、左手捏合抓轴时不是张开手 → 天然不参与；缩放激活期间抑制右手绘画。
+        //  手保持不动（死区内）→ zoomFactor 恒为 1，相机绝不移动。
         let zoomResult: HandZoomUpdateResult | null = null;
         if (this.spatialSettings.handZoomEnabled && overlay) {
           zoomResult = this.handZoom.update({
-            hand: left.detected
+            left: left.detected
               ? { detected: true, heldMs: left.heldMs, landmarks: left.landmarks, handednessConfidence: left.handednessConfidence }
               : null,
+            right: right.detected
+              ? { detected: true, heldMs: right.heldMs, landmarks: right.landmarks, handednessConfidence: right.handednessConfidence }
+              : null,
+            leftPinching: left.pinch.pinching,
+            rightPinching: right.pinch.pinching,
             axisDragActive: this.axisGrab.dragState !== 'IDLE',
-            axisHover: this.lastAxisHover,
-            pinching: left.pinch.pinching,
             dtSec,
             timeSec: now / 1000,
-            // V2.5 画幅修正：张开度按真实视频宽高比还原各向同性几何，
-            // 标定（16:9 视频采样）在 4:3 / 16:9 摄像头下同样成立。
+            // V2.5 画幅修正：张开判定按真实视频宽高比还原各向同性几何，
+            // 4:3 / 16:9 摄像头下同一姿势结果一致。
             videoAspect:
               inferenceVideo.videoWidth > 0 && inferenceVideo.videoHeight > 0
                 ? inferenceVideo.videoWidth / inferenceVideo.videoHeight
-                : undefined
+                : undefined,
+            // 连续模型：目标缩放百分比相对「激活时刻」的实际缩放（initialScale）。
+            cameraZoomPercent: overlay.cameraZoomPercent
           });
           if (zoomResult.zoomFactor !== 1) overlay.zoomByFactor(zoomResult.zoomFactor);
-          overlay.setZoomIndicator(zoomResult.animating, overlay.cameraZoomPercent);
+          overlay.setZoomIndicator(zoomResult.pose === 'ACTIVE', overlay.cameraZoomPercent);
         } else {
           this.handZoom.reset();
           overlay?.setZoomIndicator(false, 100);
+        }
+        // V2.10：双手缩放激活期间抑制右手绘画（规格：进入双手缩放时暂时关闭 Draw Mode，
+        // 防止退出容差窗口内右手误起笔）。抑制表现为「右手未捏合」→ 进行中的笔画自然收笔。
+        const drawSuppressed = zoomResult !== null && zoomResult.pose === 'ACTIVE';
+        // V2.8：会话记录（仅在用户 START 后）按生产推理帧写入；回放沿主循环按壁钟推进。
+        if (this.zoomRecorder.isRecording) {
+          this.recordZoomFrame(now, dtSec, frame, left, right, zoomResult, inferenceVideo, overlay);
+        }
+        if (this.zoomReplayer && this.zoomReplayer.isPlaying) {
+          this.zoomReplayer.advance(now);
+        }
+        if (this.zoomRecorderPanel && now - this.lastZoomUiTs > 150) {
+          this.lastZoomUiTs = now;
+          this.refreshZoomRecorderPanel();
         }
         // V2.4.3 诊断面板刷新（150ms 节流；仅在 ?debugHands=1 时有内容）。
         if (this.handDebugEnabled && now - this.lastUiUpdate > 150) {
@@ -1790,7 +1841,7 @@ export class V2Controller {
         }
 
         const wasPinching = this.rightPinchActive;
-        this.rightPinchActive = right.pinch.pinching;
+        this.rightPinchActive = drawSuppressed ? false : right.pinch.pinching;
 
         if (this.activeTool === 'draw') {
           if (this.drawConstraint === 'free') {
@@ -1805,7 +1856,11 @@ export class V2Controller {
             const frame = this.spatialController.frame;
             this.currentAxisMatrix.compose(frame.origin, frame.quaternion, new THREE.Vector3(1, 1, 1));
             const video = inferenceVideo;
-            const drawStatus = this.spatialDrawing.update(right, this.screenAlignedFrame, now, {
+            // 双手缩放激活期间以「未捏合」的右手进入绘图管线 → 进行中笔画自然收笔、不会新起笔
+            const rightForDraw = drawSuppressed
+              ? { ...right, pinch: { ...right.pinch, pinching: false } }
+              : right;
+            const drawStatus = this.spatialDrawing.update(rightForDraw, this.screenAlignedFrame, now, {
               screenTip: tipScreen,
               unprojectAtDepth: overlay
                 ? (s, z) => overlay.unprojectScreenAtZ(s.x, s.y, z)
@@ -1845,8 +1900,9 @@ export class V2Controller {
               const tipNorm = pinchTip(right.landmarks);
               if (tipNorm) tipScreen = overlay.landmarkToScreen(tipNorm.x, tipNorm.y);
             }
-            // 捏合状态（丢帧宽限期内仍为 true）决定轮廓的开合；短暂丢帧只暂停采点，不提前收笔
-            const pinching = right.pinch.pinching;
+            // 捏合状态（丢帧宽限期内仍为 true）决定轮廓的开合；短暂丢帧只暂停采点，不提前收笔；
+            // 双手缩放激活期间抑制绘画（视为未捏合）。
+            const pinching = right.pinch.pinching && !drawSuppressed;
             const drawing = pinching && (tipScreen !== null || this.orientedCurrent.length > 0);
             let brushTipScreen: { x: number; y: number } | null = null;
             if (pinching && !wasPinching) {
@@ -2239,12 +2295,266 @@ export class V2Controller {
     right.classList.toggle('on', Boolean(state?.right.detected || state?.right.tracking === 'held'));
   }
 
+  // ------------------------------------------------------------------
+  // V2.8 缩放会话记录 / 导出 / 回放
+  // ------------------------------------------------------------------
+
+  /** 供诊断 / 测试访问记录器（不暴露到正常 UI）。 */
+  get zoomSessionRecorder(): ZoomSessionRecorder {
+    return this.zoomRecorder;
+  }
+
+  /** 当前回放引擎（未加载会话为 null）。 */
+  get zoomSessionReplayer(): ZoomSessionReplayer | null {
+    return this.zoomReplayer;
+  }
+
+  /** 显式开始记录（用户点 START / 测试调用）：只记录元数据，不采集图像。 */
+  startZoomRecording(opts: { source?: ZoomSessionSource; scenarioTag?: string } = {}): void {
+    const video = this.overlay?.videoElement ?? this.host.getVideo();
+    const settings = this.host.getSettings();
+    const cm = this.host.getCameraManager();
+    const w = video && Number.isFinite(video.videoWidth) ? video.videoWidth : 0;
+    const h = video && Number.isFinite(video.videoHeight) ? video.videoHeight : 0;
+    const config: ZoomSessionConfigSnapshot = {
+      pinch: {
+        startThreshold: settings.pinchStartThreshold,
+        releaseThreshold: settings.pinchReleaseThreshold,
+        aspectRatio: cm.aspectRatio,
+        smoothing: settings.pinchSmoothing,
+        stabilizeFrames: settings.pinchStabilizeFrames,
+        graceMs: settings.handLossGraceMs
+      },
+      handLossGraceMs: settings.handLossGraceMs,
+      mirrorCamera: settings.mirrorCamera,
+      filter: { minCutoff: settings.minCutoff, beta: settings.beta, dCutoff: settings.dCutoff },
+      captureActive: this.captureActive,
+      handZoom: this.handZoom.getConfig()
+    };
+    this.zoomRecorder.start({
+      source: opts.source ?? 'DESKTOP_WEBCAM',
+      scenarioTag: opts.scenarioTag ?? 'unspecified',
+      videoWidth: w,
+      videoHeight: h,
+      videoAspect: w > 0 && h > 0 ? w / h : 0,
+      nominalFrameRate: this.readNominalFrameRate(video),
+      config
+    });
+    this.lastZoomUiTs = 0;
+    this.refreshZoomRecorderPanel();
+  }
+
+  stopZoomRecording(): void {
+    this.zoomRecorder.stop();
+    this.refreshZoomRecorderPanel();
+  }
+
+  /** 组装并导出当前记录（返回导出文本；无记录时抛错）。 */
+  exportZoomRecording(ext: 'json' | 'csv', download = true): string {
+    if (this.zoomRecorder.frames.length === 0) {
+      if (download) this.notify('没有可导出的记录', 'info', '请先点 START 采集会话。', 3000);
+      return '';
+    }
+    const text = ext === 'json' ? this.zoomRecorder.exportJson() : this.zoomRecorder.exportCsv();
+    if (download) {
+      const file = this.zoomRecorder.suggestFileName(ext);
+      const mime = ext === 'json' ? 'application/json' : 'text/csv;charset=utf-8';
+      const ok = downloadTextFile(file, text, mime);
+      if (ok) this.notify(`已导出 ${file}`, 'success', '文件仅保存在本机（不含图像）。', 3000);
+      else this.notify('导出失败', 'warning', '当前环境不支持本地下载。', 3000);
+    }
+    return text;
+  }
+
+  /** 加载 JSON 会话并创建回放引擎（经生产管线重放）。返回 replayer 或 null（格式错误）。 */
+  loadZoomReplay(text: string, fileName = 'session.json'): ZoomSessionReplayer | null {
+    this.zoomReplayFileName = fileName;
+    try {
+      const session = parseZoomSession(text);
+      this.zoomReplayer = new ZoomSessionReplayer(session);
+      this.zoomReplayError = null;
+    } catch (err) {
+      this.zoomReplayer = null;
+      this.zoomReplayError = String((err as Error)?.message ?? err);
+    }
+    this.refreshZoomRecorderPanel();
+    return this.zoomReplayer;
+  }
+
+  private refreshZoomRecorderPanel(): void {
+    const panel = this.zoomRecorderPanel;
+    if (!panel) return;
+    panel.updateRecorder(this.zoomRecorder.getInfo());
+    const r = this.zoomReplayer;
+    if (!r) {
+      panel.updateReplay({ loaded: false, error: this.zoomReplayError });
+      return;
+    }
+    panel.updateReplay({
+      loaded: true,
+      fileName: this.zoomReplayFileName,
+      playing: r.isPlaying,
+      frame: r.lastFrameInfo(),
+      report: r.report(),
+      error: this.zoomReplayError
+    });
+  }
+
+  private readNominalFrameRate(video: HTMLVideoElement | null | undefined): number | null {
+    try {
+      const stream = (video?.srcObject ?? null) as MediaStream | null;
+      const track = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks()[0] : undefined;
+      const fps = track && typeof track.getSettings === 'function' ? track.getSettings().frameRate : undefined;
+      return typeof fps === 'number' && Number.isFinite(fps) && fps > 0 ? fps : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private toRecordedHand(
+    role: RecordedRole,
+    handedness: RecordedHandedness,
+    h: BimanualState['left'] | BimanualState['right'],
+    aspect: number
+  ): RecordedHandFrame {
+    const lm = h.detected && h.landmarks && h.landmarks.length >= 21 ? h.landmarks : null;
+    let bbox: { width: number; height: number } | null = null;
+    let palmScale: number | null = null;
+    if (lm) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const p of lm) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      if (Number.isFinite(minX) && Number.isFinite(minY) && Number.isFinite(maxX) && Number.isFinite(maxY)) {
+        bbox = { width: maxX - minX, height: maxY - minY };
+      }
+      palmScale = Math.hypot((lm[5].x - lm[17].x) * aspect, lm[5].y - lm[17].y);
+    }
+    const pinchDist = h.pinch && Number.isFinite(h.pinch.normalizedDistance) ? h.pinch.normalizedDistance : null;
+    return {
+      role,
+      handedness,
+      landmarks: lm ? lm.map((p) => ({ x: p.x, y: p.y, z: p.z })) : null,
+      confidence: h.detected && Number.isFinite(h.handednessConfidence) ? h.handednessConfidence : null,
+      detected: h.detected,
+      tracking: h.tracking,
+      heldMs: Number.isFinite(h.heldMs) ? h.heldMs : null,
+      pinching: Boolean(h.pinch?.pinching),
+      pinchNormalizedDistance: pinchDist,
+      boundingBox: bbox,
+      palmScale
+    };
+  }
+
+  /** 记录一帧：完全来自生产帧处理结果（不新增测量、不修改数值）。 */
+  private recordZoomFrame(
+    now: number,
+    dtSec: number,
+    bimanualFrame: BimanualFrame,
+    left: BimanualState['left'],
+    right: BimanualState['right'],
+    zoomResult: HandZoomUpdateResult | null,
+    video: HTMLVideoElement,
+    overlay: CameraOverlayWorkspace | null
+  ): void {
+    const w = video && Number.isFinite(video.videoWidth) ? video.videoWidth : 0;
+    const h = video && Number.isFinite(video.videoHeight) ? video.videoHeight : 0;
+    const aspect = w > 0 && h > 0 ? w / h : 0;
+    const aspectForPalm = aspect > 0 ? aspect : 4 / 3;
+    // V2.8：<video> 元数据可能在 START 之后才就绪 → 补全记录元数据中的缺失测量
+    if (w > 0 && h > 0) {
+      const cfg = this.zoomRecorder.startConfig;
+      const needFps = Boolean(cfg && cfg.nominalFrameRate === null);
+      this.zoomRecorder.noteVideoSource({
+        videoWidth: w,
+        videoHeight: h,
+        videoAspect: aspect,
+        nominalFrameRate: needFps ? this.readNominalFrameRate(video) : null
+      });
+    }
+    const snap = this.handZoom.debugSnapshot();
+    const inferenceHands: RecordedInferenceHand[] = bimanualFrame.hands.map((hand) => ({
+      handedness: hand.handedness === 'Left' ? 'LEFT' : hand.handedness === 'Right' ? 'RIGHT' : 'UNKNOWN',
+      confidence: Number.isFinite(hand.handednessConfidence) ? hand.handednessConfidence : null,
+      landmarks: hand.landmarks.map((p) => ({ x: p.x, y: p.y, z: p.z }))
+    }));
+    let validFrame = false;
+    let rejectedReason: string | null = null;
+    if (zoomResult) {
+      // V2.10：有效手势帧 = 双手都张开且几何可信（separation 有值）。
+      validFrame = zoomResult.separation !== null;
+      if (!validFrame) {
+        const dragging = this.axisGrab.dragState !== 'IDLE';
+        if (dragging) {
+          rejectedReason = 'axis-drag';
+        } else if (snap.rejected) {
+          rejectedReason = snap.rejected;
+        } else if (!left.detected || !right.detected) {
+          const held = (left.detected && left.tracking === 'held') || (right.detected && right.tracking === 'held');
+          rejectedReason = held ? 'hand-stale-held' : 'hand-lost';
+        } else if (left.pinch.pinching || right.pinch.pinching) {
+          rejectedReason = 'hand-pinching';
+        } else {
+          rejectedReason = zoomResult.pose === 'INACTIVE' ? 'not-open-both' : (snap.rejected ?? zoomResult.resetReason ?? null);
+        }
+      } else {
+        rejectedReason = snap.rejected;
+      }
+    } else {
+      rejectedReason = 'zoom-disabled';
+    }
+    const rec: ZoomFrameRecord = {
+      timestampMs: now,
+      inferenceTimestampMs: bimanualFrame.timestamp,
+      deltaTimeMs: dtSec * 1000,
+      videoAspect: aspect,
+      frameStale: bimanualFrame.stale,
+      frameHeldMs: bimanualFrame.heldMs,
+      frameError: bimanualFrame.error,
+      inferenceHands,
+      hands: [
+        this.toRecordedHand('LEFT', 'LEFT', left, aspectForPalm),
+        this.toRecordedHand('RIGHT', 'RIGHT', right, aspectForPalm)
+      ],
+      rawPinchDistance: zoomResult ? zoomResult.pinchDistance : null,
+      filteredPinchDistance: null,
+      separationPalmWidths: zoomResult ? zoomResult.separation : null,
+      bothHandsOpen: zoomResult ? zoomResult.separation !== null : false,
+      currentPose: zoomResult ? zoomResult.pose : 'INACTIVE',
+      currentPhase: zoomResult ? zoomResult.phase : 'IDLE',
+      phaseDurationMs: zoomResult ? zoomResult.motionMs : 0,
+      endpointDwellMs: zoomResult ? zoomResult.dwellMs : 0,
+      lastCompletedPhaseMs: snap.lastPhaseMs,
+      validFrame,
+      rejectedReason,
+      axisHover: this.lastAxisHover,
+      axisDragActive: this.axisGrab.dragState !== 'IDLE',
+      gestureEventCount: zoomResult ? zoomResult.gestureEventCount : 0,
+      acceptedZoomCommandCount: zoomResult ? zoomResult.zoomCommandCount : 0,
+      animationActive: zoomResult ? zoomResult.animating : false,
+      gestureEvent: zoomResult ? zoomResult.event : null,
+      eventSequenceId: zoomResult ? zoomResult.sequenceId : 0,
+      cameraZoomFactor: zoomResult ? zoomResult.zoomFactor : 1,
+      cameraZoomPercent: overlay ? overlay.cameraZoomPercent : null
+    };
+    this.zoomRecorder.recordFrame(rec);
+  }
+
   private notify(title: string, type: 'info' | 'success' | 'warning' | 'error', detail?: string, ms = 4000): void {
     this.host.notify(title, type, detail, ms);
   }
 
   dispose(): void {
     this.disposed = true;
+    this.zoomRecorderPanel?.dispose();
+    this.zoomRecorderPanel = null;
+    if (this.zoomRecorder.isRecording) this.zoomRecorder.stop();
     this.spatialPreview?.dispose();
     this.modelManager.dispose();
   }
